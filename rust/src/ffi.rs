@@ -132,7 +132,6 @@ impl ControllerOps {
         unsafe { (self.get_le_features)(self.user_pointer) }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn get_le_event_mask(&self) -> u64 {
         unsafe { (self.get_le_event_mask)(self.user_pointer) }
     }

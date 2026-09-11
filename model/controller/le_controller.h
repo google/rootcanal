@@ -274,9 +274,6 @@ public:
                      bool all_phys_no_receive_preference, uint8_t tx_phys, uint8_t rx_phys,
                      bluetooth::hci::PhyOptions phy_options);
 
-  // HCI LE Set Data Length (Vol 4, Part E § 7.8.33).
-  ErrorCode LeSetDataLength(uint16_t connection_handle, uint16_t tx_octets, uint16_t tx_time);
-
   // HCI LE Set Host Feature command (Vol 4, Part E § 7.8.115).
   ErrorCode LeSetHostFeature(uint8_t bit_number, uint8_t bit_value);
 
@@ -751,14 +748,6 @@ public:
     return true;
   }
 
-  uint16_t GetLeSuggestedMaxTxOctets() const { return le_suggested_max_tx_octets_; }
-  uint16_t GetLeSuggestedMaxTxTime() const { return le_suggested_max_tx_time_; }
-
-  void SetLeSuggestedMaxTxOctets(uint16_t max_tx_octets) {
-    le_suggested_max_tx_octets_ = max_tx_octets;
-  }
-  void SetLeSuggestedMaxTxTime(uint16_t max_tx_time) { le_suggested_max_tx_time_ = max_tx_time; }
-
 private:
   const Address& address_;
   const ControllerProperties& properties_;
@@ -791,10 +780,6 @@ private:
   uint64_t event_mask_{0x00001fffffffffff};
   uint64_t event_mask_page_2_{0x0};
   uint64_t le_event_mask_{0x01f};
-
-  // Suggested Default Data Length (Vol 4, Part E § 7.8.34).
-  uint16_t le_suggested_max_tx_octets_{0x001b};
-  uint16_t le_suggested_max_tx_time_{0x0148};
 
   // LE Default Subrate parameters (Vol 4, Part E § 7.8.123).
   LeAclSubrateParameters default_subrate_parameters_{};

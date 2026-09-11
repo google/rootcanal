@@ -59,6 +59,7 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
 
         # Start the controller timer.
         await controller.start()
+        self.addCleanup(controller.stop)
 
         # Reset the controller and enable all events and LE events.
         controller.send_cmd(hci.Reset())
@@ -460,6 +461,79 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
 
         return connection_complete.connection_handle
 
+    async def le_set_phy(
+        self,
+        acl_connection_handle: int,
+        peer_address: hci.Address,
+        role: hci.Role,
+        phy: hci.PhyType,
+        current_phy: hci.PhyType = hci.PhyType.LE_1M,
+    ):
+        """Switch the connection TX/RX PHY from current_phy to phy via the
+        PHY Update procedure."""
+        phy_bit = {
+            hci.PhyType.LE_1M: 0x1,
+            hci.PhyType.LE_2M: 0x2,
+            hci.PhyType.LE_CODED: 0x4,
+        }[phy]
+        controller = self.controller
+        controller.send_cmd(
+            hci.LeSetPhy(
+                connection_handle=acl_connection_handle,
+                all_phys_no_transmit_preference=False,
+                all_phys_no_receive_preference=False,
+                tx_phys=phy_bit,
+                rx_phys=phy_bit,
+                phy_options=hci.PhyOptions.NO_PREFERENCE,
+            )
+        )
+        await self.expect_evt(
+            hci.LeSetPhyStatus(status=ErrorCode.SUCCESS, num_hci_command_packets=1)
+        )
+        await self.expect_ll(
+            ll.LlPhyReq(
+                source_address=controller.address,
+                destination_address=peer_address,
+                tx_phys=phy_bit,
+                rx_phys=phy_bit,
+            )
+        )
+        ind_phy = 0x0 if phy == current_phy else phy_bit
+        if role == hci.Role.CENTRAL:
+            controller.send_ll(
+                ll.LlPhyRsp(
+                    source_address=peer_address,
+                    destination_address=controller.address,
+                    tx_phys=phy_bit,
+                    rx_phys=phy_bit,
+                )
+            )
+            await self.expect_ll(
+                ll.LlPhyUpdateInd(
+                    source_address=controller.address,
+                    destination_address=peer_address,
+                    phy_c_to_p=ind_phy,
+                    phy_p_to_c=ind_phy,
+                )
+            )
+        else:
+            controller.send_ll(
+                ll.LlPhyUpdateInd(
+                    source_address=peer_address,
+                    destination_address=controller.address,
+                    phy_c_to_p=ind_phy,
+                    phy_p_to_c=ind_phy,
+                )
+            )
+        await self.expect_evt(
+            hci.LePhyUpdateComplete(
+                status=ErrorCode.SUCCESS,
+                connection_handle=acl_connection_handle,
+                tx_phy=phy,
+                rx_phy=phy,
+            )
+        )
+
     async def establish_acl_connection_central(
         self, peer_address: hci.Address
     ) -> int:
@@ -573,6 +647,3 @@ class ControllerTest(unittest.IsolatedAsyncioTestCase):
         )
 
         return connection_complete.connection_handle
-
-    def tearDown(self):
-        self.controller.stop()

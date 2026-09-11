@@ -51,8 +51,8 @@ using bluetooth::hci::OpCode;
 
 namespace rootcanal {
 constexpr uint16_t kNumCommandPackets = 0x01;
-constexpr uint16_t kLeMaximumDataLength = 64;
-constexpr uint16_t kLeMaximumDataTime = 0x148;
+constexpr uint16_t kLeMaximumDataLength = 251;
+constexpr uint16_t kLeMaximumDataTime = 0x4290;
 constexpr uint8_t kTransmitPowerLevel = -20;
 
 constexpr bool kLeApcfTransportDiscoveryDataFilterSupported = false;
@@ -2233,8 +2233,8 @@ void DualModeController::LeReadMaximumDataLength(CommandView command) {
   bluetooth::hci::LeMaximumDataLength data_length;
   data_length.supported_max_rx_octets_ = kLeMaximumDataLength;
   data_length.supported_max_rx_time_ = kLeMaximumDataTime;
-  data_length.supported_max_tx_octets_ = kLeMaximumDataLength + 10;
-  data_length.supported_max_tx_time_ = kLeMaximumDataTime + 10;
+  data_length.supported_max_tx_octets_ = kLeMaximumDataLength;
+  data_length.supported_max_tx_time_ = kLeMaximumDataTime;
   send_event_(bluetooth::hci::LeReadMaximumDataLengthCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, data_length));
 }
@@ -2279,51 +2279,6 @@ void DualModeController::LeSetPhy(CommandView command) {
           command_view->GetAllPhysNoReceivePreference(), command_view->GetTxPhys(),
           command_view->GetRxPhys(), command_view->GetPhyOptions());
   send_event_(bluetooth::hci::LeSetPhyStatusBuilder(status, kNumCommandPackets));
-}
-
-void DualModeController::LeSetDataLength(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetDataLengthView::Decode(command);
-  CHECK_PACKET_VIEW(command_view, command);
-
-  DEBUG(id_, "<< LE Set Data Length");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
-
-  ErrorCode status =
-          le_controller_.LeSetDataLength(command_view->GetConnectionHandle(),
-                                         command_view->GetTxOctets(), command_view->GetTxTime());
-  send_event_(bluetooth::hci::LeSetDataLengthCompleteBuilder(kNumCommandPackets, status,
-                                                             command_view->GetConnectionHandle()));
-}
-
-void DualModeController::LeReadSuggestedDefaultDataLength(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadSuggestedDefaultDataLengthView::Decode(command);
-  CHECK_PACKET_VIEW(command_view, command);
-
-  DEBUG(id_, "<< LE Read Suggested Default Data Length");
-
-  send_event_(bluetooth::hci::LeReadSuggestedDefaultDataLengthCompleteBuilder(
-          kNumCommandPackets, ErrorCode::SUCCESS, le_controller_.GetLeSuggestedMaxTxOctets(),
-          le_controller_.GetLeSuggestedMaxTxTime()));
-}
-
-void DualModeController::LeWriteSuggestedDefaultDataLength(CommandView command) {
-  auto command_view = bluetooth::hci::LeWriteSuggestedDefaultDataLengthView::Decode(command);
-  CHECK_PACKET_VIEW(command_view, command);
-
-  DEBUG(id_, "<< LE Write Suggested Default Data Length");
-
-  uint16_t max_tx_octets = command_view->GetTxOctets();
-  uint16_t max_tx_time = command_view->GetTxTime();
-  ErrorCode status = ErrorCode::SUCCESS;
-  if (max_tx_octets > 0xFB || max_tx_octets < 0x1B || max_tx_time < 0x148 || max_tx_time > 0x4290) {
-    status = ErrorCode::INVALID_HCI_COMMAND_PARAMETERS;
-  } else {
-    le_controller_.SetLeSuggestedMaxTxOctets(max_tx_octets);
-    le_controller_.SetLeSuggestedMaxTxTime(max_tx_time);
-  }
-
-  send_event_(bluetooth::hci::LeWriteSuggestedDefaultDataLengthCompleteBuilder(kNumCommandPackets,
-                                                                               status));
 }
 
 static ErrorCode generateP256Key(std::array<uint8_t, 32>& key_x_coordinate,
@@ -4466,11 +4421,9 @@ DualModeController::GetHciCommandHandlers() {
            &DualModeController::LeRemoteConnectionParameterRequestReply},
           {OpCode::LE_REMOTE_CONNECTION_PARAMETER_REQUEST_NEGATIVE_REPLY,
            &DualModeController::LeRemoteConnectionParameterRequestNegativeReply},
-          {OpCode::LE_SET_DATA_LENGTH, &DualModeController::LeSetDataLength},
-          {OpCode::LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH,
-           &DualModeController::LeReadSuggestedDefaultDataLength},
-          {OpCode::LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH,
-           &DualModeController::LeWriteSuggestedDefaultDataLength},
+          {OpCode::LE_SET_DATA_LENGTH, &DualModeController::ForwardToLl},
+          {OpCode::LE_READ_SUGGESTED_DEFAULT_DATA_LENGTH, &DualModeController::ForwardToLl},
+          {OpCode::LE_WRITE_SUGGESTED_DEFAULT_DATA_LENGTH, &DualModeController::ForwardToLl},
           {OpCode::LE_READ_LOCAL_P_256_PUBLIC_KEY, &DualModeController::LeReadLocalP256PublicKey},
           //{OpCode::LE_GENERATE_DHKEY_V1,
           //&DualModeController::LeGenerateDhkeyV1},
