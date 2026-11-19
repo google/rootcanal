@@ -477,9 +477,6 @@ public:
   void LeSetAddressResolutionEnable(CommandView command);
   void LeSetResolvablePrivateAddressTimeout(CommandView command);
 
-  // 7.8.46
-  void LeReadMaximumDataLength(CommandView command);
-
   // 7.8.47 - 7.8.49
   void LeReadPhy(CommandView command);
   void LeSetDefaultPhy(CommandView command);

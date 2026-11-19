@@ -366,6 +366,22 @@ impl LinkLayer {
         command_complete(self, hci::ErrorCode::Success);
     }
 
+    // HCI LE Read Maximum Data Length (Vol 4, Part E § 7.8.46).
+    fn hci_le_read_maximum_data_length(&self, _packet: hci::LeReadMaximumDataLength) {
+        let supported_max_octets = self.supported_max_octets();
+        let supported_max_time = self.supported_max_time();
+        self.send_hci_event(hci::LeReadMaximumDataLengthComplete {
+            num_hci_command_packets: 1,
+            status: hci::ErrorCode::Success,
+            le_maximum_data_length: hci::LeMaximumDataLength {
+                supported_max_tx_octets: supported_max_octets,
+                supported_max_tx_time: supported_max_time,
+                supported_max_rx_octets: supported_max_octets,
+                supported_max_rx_time: supported_max_time,
+            },
+        });
+    }
+
     // HCI LE Set Data Length (Vol 4, Part E § 7.8.33).
     fn hci_le_set_data_length(&mut self, packet: hci::LeSetDataLength) {
         let connection_handle = packet.connection_handle();
@@ -489,6 +505,7 @@ impl LinkLayer {
                 self.hci_le_write_suggested_default_data_length(packet)
             }
             Ok(LeSetDataLength(packet)) => self.hci_le_set_data_length(packet),
+            Ok(LeReadMaximumDataLength(packet)) => self.hci_le_read_maximum_data_length(packet),
             Ok(LeSetCigParameters(packet)) => self.iso.hci_le_set_cig_parameters(packet),
             Ok(LeSetCigParametersTest(packet)) => self.iso.hci_le_set_cig_parameters_test(packet),
             Ok(LeCreateCis(packet)) => self.iso.hci_le_create_cis(packet),

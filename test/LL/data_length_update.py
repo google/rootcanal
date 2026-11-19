@@ -54,6 +54,22 @@ class Test(ControllerTest):
             self.SUPPORTED_MAX_TIME_CODED if coded else self.SUPPORTED_MAX_TIME_UNCODED
         )
 
+    # Verify LE Read Maximum Data Length reports the controller's supported bounds.
+    async def test_le_read_maximum_data_length(self):
+        self.controller.send_cmd(hci.LeReadMaximumDataLength())
+        await self.expect_evt(
+            hci.LeReadMaximumDataLengthComplete(
+                status=ErrorCode.SUCCESS,
+                num_hci_command_packets=1,
+                le_maximum_data_length=hci.LeMaximumDataLength(
+                    supported_max_tx_octets=self.SUPPORTED_MAX_OCTETS,
+                    supported_max_tx_time=self.supported_max_time,
+                    supported_max_rx_octets=self.SUPPORTED_MAX_OCTETS,
+                    supported_max_rx_time=self.supported_max_time,
+                ),
+            )
+        )
+
     # Verify LE Set Data Length rejects unknown handles with 0x02 before range checks.
     async def test_unknown_connection_handle(self):
         for tx_octets, tx_time in [

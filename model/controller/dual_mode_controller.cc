@@ -51,8 +51,6 @@ using bluetooth::hci::OpCode;
 
 namespace rootcanal {
 constexpr uint16_t kNumCommandPackets = 0x01;
-constexpr uint16_t kLeMaximumDataLength = 251;
-constexpr uint16_t kLeMaximumDataTime = 0x4290;
 constexpr uint8_t kTransmitPowerLevel = -20;
 
 constexpr bool kLeApcfTransportDiscoveryDataFilterSupported = false;
@@ -2222,21 +2220,6 @@ void DualModeController::LeReadLocalResolvableAddress(CommandView command) {
           &local_resolvable_address);
   send_event_(bluetooth::hci::LeReadLocalResolvableAddressCompleteBuilder(
           kNumCommandPackets, status, local_resolvable_address));
-}
-
-void DualModeController::LeReadMaximumDataLength(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadMaximumDataLengthView::Decode(command);
-  CHECK_PACKET_VIEW(command_view, command);
-
-  DEBUG(id_, "<< LE Read Maximum Data Length");
-
-  bluetooth::hci::LeMaximumDataLength data_length;
-  data_length.supported_max_rx_octets_ = kLeMaximumDataLength;
-  data_length.supported_max_rx_time_ = kLeMaximumDataTime;
-  data_length.supported_max_tx_octets_ = kLeMaximumDataLength;
-  data_length.supported_max_tx_time_ = kLeMaximumDataTime;
-  send_event_(bluetooth::hci::LeReadMaximumDataLengthCompleteBuilder(
-          kNumCommandPackets, ErrorCode::SUCCESS, data_length));
 }
 
 void DualModeController::LeReadPhy(CommandView command) {
@@ -4441,7 +4424,7 @@ DualModeController::GetHciCommandHandlers() {
            &DualModeController::LeSetAddressResolutionEnable},
           {OpCode::LE_SET_RESOLVABLE_PRIVATE_ADDRESS_TIMEOUT,
            &DualModeController::LeSetResolvablePrivateAddressTimeout},
-          {OpCode::LE_READ_MAXIMUM_DATA_LENGTH, &DualModeController::LeReadMaximumDataLength},
+          {OpCode::LE_READ_MAXIMUM_DATA_LENGTH, &DualModeController::ForwardToLl},
           {OpCode::LE_READ_PHY, &DualModeController::LeReadPhy},
           {OpCode::LE_SET_DEFAULT_PHY, &DualModeController::LeSetDefaultPhy},
           {OpCode::LE_SET_PHY, &DualModeController::LeSetPhy},
