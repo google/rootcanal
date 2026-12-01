@@ -1949,6 +1949,9 @@ ControllerProperties::ControllerProperties(rootcanal::configuration::Controller 
         le_max_advertising_data_length = 160;
         le_num_supported_advertising_sets = 12;
         le_periodic_advertiser_list_size = 12;
+        // PTS treats ACL connection handle 0x0000 as invalid/disconnected in
+        // TC_TESTER_DISCOVER_SERVICE_OVER_SDP_FAILS (e.g. CCP/SR/SGGIT/SDPNF/BV-02-C).
+        quirks.use_nonzero_connection_handles = true;
         break;
 
       default:
@@ -2034,6 +2037,9 @@ ControllerProperties::ControllerProperties(rootcanal::configuration::Controller 
     }
     if (config.quirks().has_hardware_error_before_reset()) {
       quirks.hardware_error_before_reset = config.quirks().hardware_error_before_reset();
+    }
+    if (config.quirks().has_use_nonzero_connection_handles()) {
+      quirks.use_nonzero_connection_handles = config.quirks().use_nonzero_connection_handles();
     }
     // TODO(b/270606199): support send_acl_data_before_connection_complete
   }

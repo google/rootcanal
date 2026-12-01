@@ -302,11 +302,21 @@ ErrorCode LeController::LeSetAdvertisingSetRandomAddress(uint8_t advertising_han
   // Advertising_Handle parameter is using connectable advertising and is
   // enabled, the Controller shall return the error code
   // Command Disallowed (0x0C).
-  if (advertiser.advertising_enable) {
-    INFO(id_, "advertising is enabled for the specified advertising set");
+  if (advertiser.advertising_enable && advertiser.IsConnectable()) {
+    INFO(id_, "connectable advertising is enabled for the specified advertising set");
     return ErrorCode::COMMAND_DISALLOWED;
   }
 
+  // The address of an enabled non-connectable advertising set can be changed.
+  // If the set is currently advertising with its previous random address
+  // (Own_Address_Type 0x01, or 0x03 without a matching resolving list entry),
+  // use the new address in the next advertising events.
+  if (advertiser.advertising_enable && advertiser.random_address.has_value() &&
+      advertiser.advertising_address == AddressWithType{advertiser.random_address.value(),
+                                                        AddressType::RANDOM_DEVICE_ADDRESS}) {
+    advertiser.advertising_address =
+            AddressWithType{random_address, AddressType::RANDOM_DEVICE_ADDRESS};
+  }
   advertiser.random_address = random_address;
   return ErrorCode::SUCCESS;
 }

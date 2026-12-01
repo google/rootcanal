@@ -11,18 +11,18 @@ emulation of the scheduler and base-band is out of scope.
 
 ## Usage
 
-RootCanal can be natively built or installed pre-compiled though the PyPI
+RootCanal can be natively built or installed pre-compiled through the PyPI
 `rootcanal` package. Both options have been tested with `linux-x86_64` and
 `macos-arm64`, `windows` is not yet supported.
 
 ### Build instructions
 
-```
+```bash
 sudo apt install bazel rustc cargo
 cargo install pdl-compiler --version 0.3.2
 ```
 
-```
+```bash
 git clone https://github.com/google/rootcanal.git
 cd rootcanal
 git submodule update --init
@@ -31,9 +31,24 @@ bazel run :rootcanal
 
 ### Python instructions
 
-```
+Install and run the prebuilt binary from PyPI (`python -m rootcanal` is packaged only in the PyPI wheel):
+
+```bash
 pip install rootcanal
 python -m rootcanal
+```
+
+### AOSP build and emulator integration
+
+RootCanal is integrated in the Cuttlefish and Goldfish emulators, where external
+hosts can connect to HCI port 7300. To build and run it as a standalone host
+tool from an AOSP checkout:
+
+```bash
+source build/envsetup.sh
+lunch aosp_cf_x86_64_phone-userdebug
+m root-canal
+./out/host/linux-x86/bin/root-canal
 ```
 
 ### Launch options

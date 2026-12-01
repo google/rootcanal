@@ -75,4 +75,41 @@ TEST_F(InvalidPacketHandlerTest, RegisteredHandler) {
   ASSERT_EQ(hci_event, kHardwareErrorEvent);
 }
 
+// LE APCF Set Filtering Parameters command, with action Add
+// and missing parameters after the filter index.
+const std::vector<uint8_t> kInvalidLeApcfAddFilteringParametersPacket = {0x57, 0xFD, 0x03,
+                                                                         0x01, 0x00, 0x00};
+
+// LE APCF Broadcaster Address command, with action Add
+// and missing parameters after the filter index.
+const std::vector<uint8_t> kInvalidLeApcfAddBroadcasterAddressPacket = {0x57, 0xFD, 0x03,
+                                                                        0x02, 0x00, 0x00};
+
+TEST_F(InvalidPacketHandlerTest, LeApcfNestedSubcommand) {
+  static int invalid_packet_count;
+  static InvalidPacketReason invalid_packet_reason;
+  static std::vector<uint8_t> hci_event;
+
+  controller_.RegisterInvalidPacketHandler([&](uint32_t, InvalidPacketReason reason, std::string,
+                                               std::vector<uint8_t> const&) {
+    invalid_packet_count++;
+    invalid_packet_reason = reason;
+  });
+
+  controller_.RegisterEventChannel([&](std::shared_ptr<std::vector<uint8_t>> packet) {
+    hci_event = std::vector<uint8_t>(*packet);
+  });
+
+  for (auto const& command : {kInvalidLeApcfAddFilteringParametersPacket,
+                              kInvalidLeApcfAddBroadcasterAddressPacket}) {
+    invalid_packet_count = 0;
+    hci_event.clear();
+
+    controller_.HandleCommand(std::make_shared<std::vector<uint8_t>>(command));
+    ASSERT_EQ(invalid_packet_count, 1);
+    ASSERT_EQ(invalid_packet_reason, InvalidPacketReason::kParseError);
+    ASSERT_EQ(hci_event, kHardwareErrorEvent);
+  }
+}
+
 }  // namespace rootcanal

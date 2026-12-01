@@ -46,6 +46,13 @@ struct ControllerQuirks {
   // but the Host stack is loaded post-initialization. This quirk
   // ensures that the stack will reset itself after reloading.
   bool hardware_error_before_reset{false};
+
+  // Certain hosts (such as PTS in TC_TESTER_DISCOVER_SERVICE_OVER_SDP_FAILS)
+  // treat connection handle 0x0000 as invalid or disconnected.
+  //
+  // This quirk configures the controller to allocate BR/EDR ACL connection
+  // handles starting from 0x0001 instead of 0x0000.
+  bool use_nonzero_connection_handles{false};
 };
 
 // Channel Sounding capabilities (Core Spec Vol 4, Part E § 7.8.130).

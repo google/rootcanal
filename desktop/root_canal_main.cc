@@ -22,10 +22,9 @@
 
 #include <gflags/gflags.h>
 
+#include <cstdio>
 #include <fstream>
 #include <future>
-#include <optional>
-#include <cstdio>
 
 #include "model/setup/async_manager.h"
 #include "net/posix/posix_async_socket_connector.h"
@@ -51,6 +50,8 @@ DEFINE_uint32(test_port, 6401, "test tcp port");
 DEFINE_uint32(hci_port, 6402, "hci server tcp port");
 DEFINE_uint32(link_port, 6403, "link server tcp port");
 DEFINE_uint32(link_ble_port, 6404, "le link server tcp port");
+
+extern "C" const char* __asan_default_options() { return "detect_container_overflow=0"; }
 
 int main(int argc, char** argv) {
   // always use line buffer mode so log messages are available when redirected

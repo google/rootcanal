@@ -2120,7 +2120,7 @@ ErrorCode LeController::LeReadRemoteTransmitPowerLevel(uint16_t connection_handl
     send_event_(bluetooth::hci::LeTransmitPowerReportingBuilder::Create(
             ErrorCode::SUCCESS, connection_handle,
             bluetooth::hci::ReportingReason::READ_COMMAND_COMPLETE, phy,
-            /*transmit_power_level*/ -30,
+            /*transmit_power_level*/ 0,
             /*transmit_power_level_flag*/ 0,
             /*delta*/ 0x7f));
   });
@@ -4212,6 +4212,7 @@ void LeController::LeChannelSounding() {
               config.remaining_procedure_count);
         config.remaining_procedure_count--;
         SendLeCsSubeventResult(connection, config);
+        connection.cs_parameters.procedure_count++;
         if (config.remaining_procedure_count > 0) {
           config.result_timeout = now + kCsProcedureInterval;
         } else {

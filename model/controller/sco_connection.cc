@@ -252,7 +252,10 @@ bool ScoConnection::NegotiateLinkParameters(ScoConnectionParameters const& peer)
                                  : std::min(peer.max_latency, parameters_.max_latency);
 
   uint8_t retransmission_effort;
-  if (state_ == SCO_STATE_SENT_SCO_CONNECTION_REQUEST) {
+  if (state_ == SCO_STATE_SENT_SCO_CONNECTION_REQUEST ||
+      (!peer.IsExtended() &&
+       (peer.retransmission_effort == (uint8_t)RetransmissionEffort::NO_RETRANSMISSION ||
+        peer.retransmission_effort == (uint8_t)RetransmissionEffort::DO_NOT_CARE))) {
     retransmission_effort = (uint8_t)RetransmissionEffort::NO_RETRANSMISSION;
   } else if (peer.retransmission_effort == parameters_.retransmission_effort ||
              peer.retransmission_effort == (uint8_t)RetransmissionEffort::DO_NOT_CARE) {

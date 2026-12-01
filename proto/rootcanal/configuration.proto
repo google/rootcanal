@@ -52,6 +52,8 @@ message ControllerQuirks {
   optional bool has_default_random_address = 2;
   // Send an Hardware Error event if any command is called before HCI Reset.
   optional bool hardware_error_before_reset = 3;
+  // Allocate BR/EDR ACL connection handles starting from 1 instead of 0.
+  optional bool use_nonzero_connection_handles = 4;
 }
 
 message VendorFeatures {

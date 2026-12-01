@@ -2951,7 +2951,7 @@ void DualModeController::LeApcf(CommandView command) {
         case bluetooth::hci::ApcfAction::ADD: {
           auto subsubcommand_view =
                   bluetooth::hci::LeApcfAddFilteringParametersView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view);
           status = le_controller_.LeApcfAddFilteringParameters(
                   subsubcommand_view.GetApcfFilterIndex(),
                   subsubcommand_view.GetApcfFeatureSelection(),
@@ -2966,7 +2966,7 @@ void DualModeController::LeApcf(CommandView command) {
         case bluetooth::hci::ApcfAction::DELETE: {
           auto subsubcommand_view =
                   bluetooth::hci::LeApcfDeleteFilteringParametersView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view);
           status = le_controller_.LeApcfDeleteFilteringParameters(
                   subsubcommand_view.GetApcfFilterIndex(), &apcf_available_spaces);
           break;
@@ -2974,7 +2974,7 @@ void DualModeController::LeApcf(CommandView command) {
         case bluetooth::hci::ApcfAction::CLEAR: {
           auto subsubcommand_view =
                   bluetooth::hci::LeApcfClearFilteringParametersView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view);
           status = le_controller_.LeApcfClearFilteringParameters(&apcf_available_spaces);
           break;
         }
@@ -3002,7 +3002,7 @@ void DualModeController::LeApcf(CommandView command) {
         case bluetooth::hci::ApcfAction::ADD: {
           auto subsubcommand_view =
                   bluetooth::hci::LeApcfAddBroadcasterAddressView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view);
           status = le_controller_.LeApcfBroadcasterAddress(
                   bluetooth::hci::ApcfAction::ADD, subsubcommand_view.GetApcfFilterIndex(),
                   subsubcommand_view.GetApcfBroadcasterAddress(),
@@ -3012,7 +3012,7 @@ void DualModeController::LeApcf(CommandView command) {
         case bluetooth::hci::ApcfAction::DELETE: {
           auto subsubcommand_view =
                   bluetooth::hci::LeApcfDeleteBroadcasterAddressView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view);
           status = le_controller_.LeApcfBroadcasterAddress(
                   bluetooth::hci::ApcfAction::DELETE, subsubcommand_view.GetApcfFilterIndex(),
                   subsubcommand_view.GetApcfBroadcasterAddress(),
@@ -3022,7 +3022,7 @@ void DualModeController::LeApcf(CommandView command) {
         case bluetooth::hci::ApcfAction::CLEAR: {
           auto subsubcommand_view =
                   bluetooth::hci::LeApcfClearBroadcasterAddressView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view);
           status = le_controller_.LeApcfBroadcasterAddress(
                   bluetooth::hci::ApcfAction::CLEAR, subsubcommand_view.GetApcfFilterIndex(),
                   Address(), bluetooth::hci::ApcfApplicationAddressType::NOT_APPLICABLE,
@@ -3329,6 +3329,34 @@ void DualModeController::CsrWriteVarid(CsrVarid varid,
   INFO(id_, "Unsupported write of CSR varid 0x{:04x}", static_cast<uint16_t>(varid));
 }
 
+// The LMP features PS keys store one page of the LMP feature mask
+// (Vol 2, Part C § 3.3) as four 16-bit words, i.e. 8 bytes in
+// little endian order.
+static bool ParseCsrLmpFeatures(std::vector<uint8_t> const& value, uint64_t* features) {
+  if (value.size() < 8) {
+    return false;
+  }
+  *features = ((uint64_t)value[0] << 0) | ((uint64_t)value[1] << 8) | ((uint64_t)value[2] << 16) |
+              ((uint64_t)value[3] << 24) | ((uint64_t)value[4] << 32) | ((uint64_t)value[5] << 40) |
+              ((uint64_t)value[6] << 48) | ((uint64_t)value[7] << 56);
+  return true;
+}
+
+static bool SerializeCsrLmpFeatures(uint64_t features, std::vector<uint8_t>* value) {
+  if (value->size() < 8) {
+    return false;
+  }
+  (*value)[0] = (uint8_t)(features >> 0);
+  (*value)[1] = (uint8_t)(features >> 8);
+  (*value)[2] = (uint8_t)(features >> 16);
+  (*value)[3] = (uint8_t)(features >> 24);
+  (*value)[4] = (uint8_t)(features >> 32);
+  (*value)[5] = (uint8_t)(features >> 40);
+  (*value)[6] = (uint8_t)(features >> 48);
+  (*value)[7] = (uint8_t)(features >> 56);
+  return true;
+}
+
 void DualModeController::CsrReadPskey(CsrPskey pskey, std::vector<uint8_t>& value) const {
   switch (pskey) {
     case CsrPskey::CSR_PSKEY_ENC_KEY_LMIN:
@@ -3341,11 +3369,28 @@ void DualModeController::CsrReadPskey(CsrPskey pskey, std::vector<uint8_t>& valu
       value[0] = 16;
       break;
 
+    case CsrPskey::CSR_PSKEY_LOCAL_SUPPORTED_FEATURES:
+      // PTS updates the LMP features with a read-modify-write of this key:
+      // return the current features so that the bits PTS does not modify
+      // are preserved.
+      if (!SerializeCsrLmpFeatures(properties_.lmp_features[0], &value)) {
+        WARNING(id_, "Invalid length {} for the read of CSR pskey 0x{:04x}", value.size(),
+                static_cast<uint16_t>(pskey));
+      }
+      break;
+
     case CSR_PSKEY_HCI_LMP_LOCAL_VERSION:
       // Return the extact version returned by the official PTS dongle.
       ASSERT(value.size() >= 2);
       value[0] = 0x08;
       value[1] = 0x08;
+      break;
+
+    case CsrPskey::CSR_PSKEY_LOCAL_SUPPORTED_FEATURES_PAGE_2:
+      if (!SerializeCsrLmpFeatures(properties_.lmp_features[2], &value)) {
+        WARNING(id_, "Invalid length {} for the read of CSR pskey 0x{:04x}", value.size(),
+                static_cast<uint16_t>(pskey));
+      }
       break;
 
     default:
@@ -3357,12 +3402,23 @@ void DualModeController::CsrReadPskey(CsrPskey pskey, std::vector<uint8_t>& valu
 void DualModeController::CsrWritePskey(CsrPskey pskey, std::vector<uint8_t> const& value) {
   switch (pskey) {
     case CsrPskey::CSR_PSKEY_LOCAL_SUPPORTED_FEATURES:
-      ASSERT(value.size() >= 8);
-      INFO(id_, "CSR Vendor updating the Local Supported Features");
-      properties_.lmp_features[0] = ((uint64_t)value[0] << 0) | ((uint64_t)value[1] << 8) |
-                                    ((uint64_t)value[2] << 16) | ((uint64_t)value[3] << 24) |
-                                    ((uint64_t)value[4] << 32) | ((uint64_t)value[5] << 40) |
-                                    ((uint64_t)value[6] << 48) | ((uint64_t)value[7] << 56);
+      if (!ParseCsrLmpFeatures(value, &properties_.lmp_features[0])) {
+        WARNING(id_, "Invalid length {} for the write of CSR pskey 0x{:04x}", value.size(),
+                static_cast<uint16_t>(pskey));
+        break;
+      }
+      INFO(id_, "CSR Vendor updating the Local Supported Features to 0x{:016x}",
+           properties_.lmp_features[0]);
+      break;
+
+    case CsrPskey::CSR_PSKEY_LOCAL_SUPPORTED_FEATURES_PAGE_2:
+      if (!ParseCsrLmpFeatures(value, &properties_.lmp_features[2])) {
+        WARNING(id_, "Invalid length {} for the write of CSR pskey 0x{:04x}", value.size(),
+                static_cast<uint16_t>(pskey));
+        break;
+      }
+      INFO(id_, "CSR Vendor updating the Local Supported Features page 2 to 0x{:016x}",
+           properties_.lmp_features[2]);
       break;
 
     default:
