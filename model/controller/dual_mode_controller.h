@@ -33,6 +33,7 @@
 #include "model/controller/le_controller.h"
 #include "model/controller/vendor_commands/csr.h"
 #include "model/devices/device.h"
+#include "packet_sink.h"
 #include "packets/hci_packets.h"
 #include "packets/link_layer_packets.h"
 #include "phy.h"
@@ -610,9 +611,9 @@ private:
   // If the packet failed to be parsed, the function sends a
   // HCI Hardware Error event to the host and logs the packet to
   // the configured handler.
-  template <typename T>
-  bool CheckPacketView(T const& view, std::string reason) {
-    if (view.IsValid()) {
+  template <typename T, typename P>
+  bool CheckPacketView(std::optional<T> const& view, P const& parent, std::string reason) {
+    if (view.has_value()) {
       return true;
     }
 
@@ -620,16 +621,25 @@ private:
 
     // Send a hardware error to reset the host, and report the packet
     // for tracing.
-    send_event_(bluetooth::hci::HardwareErrorBuilder::Create(0x43));
-    invalid_packet_handler_(id_, InvalidPacketReason::kParseError, reason, view.bytes().bytes());
+    send_event_(bluetooth::hci::HardwareErrorBuilder(0x43));
+    invalid_packet_handler_(id_, InvalidPacketReason::kParseError, reason, PacketBytes(parent));
     return false;
   }
 
+  static std::vector<uint8_t> PacketBytes(pdl::packet::slice const& packet) {
+    return pdl::packet::weak_slice(packet).bytes();
+  }
+
+  template <typename V>
+  static std::vector<uint8_t> PacketBytes(V const& view) {
+    return view.bytes().bytes();
+  }
+
   // Callbacks to send packets back to the HCI.
-  std::function<void(std::shared_ptr<bluetooth::hci::AclBuilder>)> send_acl_;
-  std::function<void(std::shared_ptr<bluetooth::hci::EventBuilder>)> send_event_;
-  std::function<void(std::shared_ptr<bluetooth::hci::ScoBuilder>)> send_sco_;
-  std::function<void(std::shared_ptr<bluetooth::hci::IsoBuilder>)> send_iso_;
+  PacketSink<> send_acl_;
+  PacketSink<> send_event_;
+  PacketSink<> send_sco_;
+  PacketSink<> send_iso_;
 
   // Report invalid packets received on this controller instance.
   std::function<void(uint32_t, InvalidPacketReason, std::string, std::vector<uint8_t> const&)>

@@ -38,6 +38,7 @@
 #include "model/controller/le_advertiser.h"
 #include "model/controller/sco_connection.h"
 #include "model/controller/vendor_commands/le_apcf.h"
+#include "packet_sink.h"
 #include "packets/hci_packets.h"
 #include "packets/link_layer_packets.h"
 #include "phy.h"
@@ -213,18 +214,13 @@ public:
   void DisconnectAll(ErrorCode reason);
 
   // Set the callbacks for sending packets to the HCI.
-  void RegisterEventChannel(
-          const std::function<void(std::shared_ptr<bluetooth::hci::EventBuilder>)>& send_event);
+  void RegisterEventChannel(PacketSink<> const& send_event);
 
-  void RegisterAclChannel(
-          const std::function<void(std::shared_ptr<bluetooth::hci::AclBuilder>)>& send_acl);
+  void RegisterAclChannel(PacketSink<> const& send_acl);
 
-  void RegisterScoChannel(
-          const std::function<void(std::shared_ptr<bluetooth::hci::ScoBuilder>)>& send_sco);
+  void RegisterScoChannel(PacketSink<> const& send_sco);
 
-  void RegisterRemoteChannel(
-          const std::function<void(std::shared_ptr<model::packets::LinkLayerPacketBuilder>,
-                                   Phy::Type, int8_t)>& send_to_remote);
+  void RegisterRemoteChannel(PacketSink<Phy::Type, int8_t> const& send_to_remote);
 
   void Paging();
   void Inquiry();
@@ -245,8 +241,14 @@ public:
   void HandleAcl(bluetooth::hci::AclView acl);
 
 protected:
-  void SendLinkLayerPacket(std::unique_ptr<model::packets::LinkLayerPacketBuilder> packet,
-                           int8_t tx_power = 0);
+  void SendLinkLayerPacket(std::shared_ptr<std::vector<uint8_t>> packet, int8_t tx_power = 0);
+
+  template <typename Builder>
+  void SendLinkLayerPacket(Builder const& packet, int8_t tx_power = 0) {
+    if (auto bytes = TryEncodePacket(packet)) {
+      SendLinkLayerPacket(std::make_shared<std::vector<uint8_t>>(std::move(*bytes)), tx_power);
+    }
+  }
 
   void IncomingAclPacket(model::packets::LinkLayerPacketView incoming, int8_t rssi);
   void IncomingScoPacket(model::packets::LinkLayerPacketView incoming);
@@ -408,14 +410,12 @@ private:
   AclConnectionHandler connections_;
 
   // Callbacks to send packets back to the HCI.
-  std::function<void(std::shared_ptr<bluetooth::hci::AclBuilder>)> send_acl_;
-  std::function<void(std::shared_ptr<bluetooth::hci::EventBuilder>)> send_event_;
-  std::function<void(std::shared_ptr<bluetooth::hci::ScoBuilder>)> send_sco_;
+  PacketSink<> send_acl_;
+  PacketSink<> send_event_;
+  PacketSink<> send_sco_;
 
   // Callback to send packets to remote devices.
-  std::function<void(std::shared_ptr<model::packets::LinkLayerPacketBuilder>, Phy::Type phy_type,
-                     int8_t tx_power)>
-          send_to_remote_;
+  PacketSink<Phy::Type, int8_t> send_to_remote_;
 
   uint32_t oob_id_{1};
   uint32_t key_id_{1};

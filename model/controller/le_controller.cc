@@ -67,9 +67,13 @@ constexpr milliseconds kNoDelayMs(0);
 const Address& LeController::GetAddress() const { return address_; }
 
 namespace {
-std::unique_ptr<model::packets::LinkLayerPacketBuilder> CreateCsCapabilitiesRequest(
+// Maximum length of the advertising data or scan response data
+// of legacy advertising PDUs (Vol 6, Part B § 2.3.1).
+constexpr size_t kMaxLegacyAdvertisingDataLength = 31;
+
+model::packets::LlCsCapabilitiesReqBuilder CreateCsCapabilitiesRequest(
         const ControllerProperties& properties, const LeAclConnection& connection) {
-  return model::packets::LlCsCapabilitiesReqBuilder::Create(
+  return model::packets::LlCsCapabilitiesReqBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           properties.cs_local_supported_capabilities.modes_supported,
           properties.cs_local_supported_capabilities.rtt_capability,
@@ -93,10 +97,10 @@ std::unique_ptr<model::packets::LinkLayerPacketBuilder> CreateCsCapabilitiesRequ
           properties.cs_local_supported_capabilities.tx_snr_capability);
 }
 
-std::unique_ptr<model::packets::LinkLayerPacketBuilder> CreateCsCapabilitiesResponse(
+model::packets::LlCsCapabilitiesRspBuilder CreateCsCapabilitiesResponse(
         const ControllerProperties& properties, const LeAclConnection& connection,
         ErrorCode status) {
-  return model::packets::LlCsCapabilitiesRspBuilder::Create(
+  return model::packets::LlCsCapabilitiesRspBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           static_cast<uint8_t>(status), properties.cs_local_supported_capabilities.modes_supported,
           properties.cs_local_supported_capabilities.rtt_capability,
@@ -559,7 +563,7 @@ ErrorCode LeController::LeSetPhy(uint16_t connection_handle, bool all_phys_no_tr
   // The HCI_LE_PHY_Update_Complete event shall be generated either when one
   // or both PHY changes or when the Controller determines that neither PHY
   // will change immediately.
-  SendLeLinkLayerPacket(model::packets::LlPhyReqBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlPhyReqBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(), tx_phys, rx_phys));
 
   connection.InitiatePhyUpdate();
@@ -587,22 +591,22 @@ static uint8_t indicate_phy(bluetooth::hci::PhyType selected, bluetooth::hci::Ph
 
 void LeController::IncomingLlPhyReq(LeAclConnection& connection,
                                     model::packets::LinkLayerPacketView incoming) {
-  auto phy_req = model::packets::LlPhyReqView::Create(incoming);
-  ASSERT(phy_req.IsValid());
+  auto phy_req = model::packets::LlPhyReqView::Decode(incoming);
+  ASSERT(phy_req.has_value());
 
   if (connection.role == bluetooth::hci::Role::PERIPHERAL) {
     // Peripheral receives the request: respond with local phy preferences
     // in LL_PHY_RSP pdu.
-    SendLeLinkLayerPacket(model::packets::LlPhyRspBuilder::Create(
-            incoming.GetDestinationAddress(), incoming.GetSourceAddress(), default_tx_phys_,
-            default_rx_phys_));
+    SendLeLinkLayerPacket(model::packets::LlPhyRspBuilder(incoming.GetDestinationAddress(),
+                                                          incoming.GetSourceAddress(),
+                                                          default_tx_phys_, default_rx_phys_));
   } else {
     // Central receives the request: respond with LL_PHY_UPDATE_IND and
     // the selected phys.
 
     // Intersect phy preferences with local preferences.
-    uint8_t tx_phys = phy_req.GetRxPhys() & default_tx_phys_;
-    uint8_t rx_phys = phy_req.GetTxPhys() & default_rx_phys_;
+    uint8_t tx_phys = phy_req->GetRxPhys() & default_tx_phys_;
+    uint8_t rx_phys = phy_req->GetTxPhys() & default_rx_phys_;
 
     // Select valid TX and RX phys from preferences.
     bluetooth::hci::PhyType phy_c_to_p = select_phy(tx_phys, connection.GetTxPhy());
@@ -615,7 +619,7 @@ void LeController::IncomingLlPhyReq(LeAclConnection& connection,
     // consist of 8 bits. If a PHY is changing, the bit corresponding to the new
     // PHY shall be set to 1 and the remaining bits to 0; if a PHY is remaining
     // unchanged, then the corresponding field shall be set to the value 0.
-    SendLeLinkLayerPacket(model::packets::LlPhyUpdateIndBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlPhyUpdateIndBuilder(
             incoming.GetDestinationAddress(), incoming.GetSourceAddress(),
             indicate_phy(phy_c_to_p, connection.GetTxPhy()),
             indicate_phy(phy_p_to_c, connection.GetRxPhy()), 0));
@@ -624,8 +628,8 @@ void LeController::IncomingLlPhyReq(LeAclConnection& connection,
     // (responder in this case).
     if ((phy_c_to_p != connection.GetTxPhy() || phy_p_to_c != connection.GetRxPhy()) &&
         IsLeEventUnmasked(SubeventCode::LE_PHY_UPDATE_COMPLETE)) {
-      send_event_(bluetooth::hci::LePhyUpdateCompleteBuilder::Create(
-              ErrorCode::SUCCESS, connection.handle, phy_c_to_p, phy_p_to_c));
+      send_event_(bluetooth::hci::LePhyUpdateCompleteBuilder(ErrorCode::SUCCESS, connection.handle,
+                                                             phy_c_to_p, phy_p_to_c));
     }
 
     // Update local state.
@@ -636,13 +640,13 @@ void LeController::IncomingLlPhyReq(LeAclConnection& connection,
 
 void LeController::IncomingLlPhyRsp(LeAclConnection& connection,
                                     model::packets::LinkLayerPacketView incoming) {
-  auto phy_rsp = model::packets::LlPhyRspView::Create(incoming);
-  ASSERT(phy_rsp.IsValid());
+  auto phy_rsp = model::packets::LlPhyRspView::Decode(incoming);
+  ASSERT(phy_rsp.has_value());
   ASSERT(connection.role == bluetooth::hci::Role::CENTRAL);
 
   // Intersect phy preferences with local preferences.
-  uint8_t tx_phys = phy_rsp.GetRxPhys() & requested_tx_phys_;
-  uint8_t rx_phys = phy_rsp.GetTxPhys() & requested_rx_phys_;
+  uint8_t tx_phys = phy_rsp->GetRxPhys() & requested_tx_phys_;
+  uint8_t rx_phys = phy_rsp->GetTxPhys() & requested_rx_phys_;
 
   // Select valid TX and RX phys from preferences.
   bluetooth::hci::PhyType phy_c_to_p = select_phy(tx_phys, connection.GetTxPhy());
@@ -655,7 +659,7 @@ void LeController::IncomingLlPhyRsp(LeAclConnection& connection,
   // consist of 8 bits. If a PHY is changing, the bit corresponding to the new
   // PHY shall be set to 1 and the remaining bits to 0; if a PHY is remaining
   // unchanged, then the corresponding field shall be set to the value 0.
-  SendLeLinkLayerPacket(model::packets::LlPhyUpdateIndBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlPhyUpdateIndBuilder(
           incoming.GetDestinationAddress(), incoming.GetSourceAddress(),
           indicate_phy(phy_c_to_p, connection.GetTxPhy()),
           indicate_phy(phy_p_to_c, connection.GetRxPhy()), 0));
@@ -663,8 +667,8 @@ void LeController::IncomingLlPhyRsp(LeAclConnection& connection,
   // Always notify the host, even if the phy selection has not changed
   // (initiator in this case).
   if (IsLeEventUnmasked(SubeventCode::LE_PHY_UPDATE_COMPLETE)) {
-    send_event_(bluetooth::hci::LePhyUpdateCompleteBuilder::Create(
-            ErrorCode::SUCCESS, connection.handle, phy_c_to_p, phy_p_to_c));
+    send_event_(bluetooth::hci::LePhyUpdateCompleteBuilder(ErrorCode::SUCCESS, connection.handle,
+                                                           phy_c_to_p, phy_p_to_c));
   }
 
   // Update local state.
@@ -675,12 +679,12 @@ void LeController::IncomingLlPhyRsp(LeAclConnection& connection,
 
 void LeController::IncomingLlPhyUpdateInd(LeAclConnection& connection,
                                           model::packets::LinkLayerPacketView incoming) {
-  auto phy_update_ind = model::packets::LlPhyUpdateIndView::Create(incoming);
-  ASSERT(phy_update_ind.IsValid());
+  auto phy_update_ind = model::packets::LlPhyUpdateIndView::Decode(incoming);
+  ASSERT(phy_update_ind.has_value());
   ASSERT(connection.role == bluetooth::hci::Role::PERIPHERAL);
 
-  bluetooth::hci::PhyType tx_phy = select_phy(phy_update_ind.GetPhyPToC(), connection.GetTxPhy());
-  bluetooth::hci::PhyType rx_phy = select_phy(phy_update_ind.GetPhyCToP(), connection.GetRxPhy());
+  bluetooth::hci::PhyType tx_phy = select_phy(phy_update_ind->GetPhyPToC(), connection.GetTxPhy());
+  bluetooth::hci::PhyType rx_phy = select_phy(phy_update_ind->GetPhyCToP(), connection.GetRxPhy());
 
   // Update local state, and notify the host.
   // The notification is sent only when the local host is initiator
@@ -688,8 +692,8 @@ void LeController::IncomingLlPhyUpdateInd(LeAclConnection& connection,
   if (IsLeEventUnmasked(SubeventCode::LE_PHY_UPDATE_COMPLETE) &&
       (tx_phy != connection.GetTxPhy() || rx_phy != connection.GetRxPhy() ||
        connection.InitiatedPhyUpdate())) {
-    send_event_(bluetooth::hci::LePhyUpdateCompleteBuilder::Create(
-            ErrorCode::SUCCESS, connection.handle, tx_phy, rx_phy));
+    send_event_(bluetooth::hci::LePhyUpdateCompleteBuilder(ErrorCode::SUCCESS, connection.handle,
+                                                           tx_phy, rx_phy));
   }
 
   connection.PhyUpdateComplete();
@@ -893,7 +897,7 @@ ErrorCode LeController::LeReadPeerResolvableAddress(PeerAddressType peer_identit
   INFO(id_,
        "peer identity address {}[{}] not found in the resolving list,"
        " or peer resolvable address unavailable",
-       peer_identity_address, PeerAddressTypeText(peer_identity_address_type));
+       peer_identity_address, PeerAddressTypeToString(peer_identity_address_type));
   return ErrorCode::UNKNOWN_CONNECTION;
 }
 
@@ -917,7 +921,7 @@ ErrorCode LeController::LeReadLocalResolvableAddress(PeerAddressType peer_identi
   INFO(id_,
        "peer identity address {}[{}] not found in the resolving list,"
        " or peer resolvable address unavailable",
-       peer_identity_address, PeerAddressTypeText(peer_identity_address_type));
+       peer_identity_address, PeerAddressTypeToString(peer_identity_address_type));
   return ErrorCode::UNKNOWN_CONNECTION;
 }
 
@@ -1183,7 +1187,7 @@ ErrorCode LeController::LePeriodicAdvertisingCreateSync(
     INFO(id_,
          "the controller is already synchronized on the periodic advertising"
          " train from {}[{}] - SID=0x{:x}",
-         advertiser_address, bluetooth::hci::AdvertiserAddressTypeText(advertiser_address_type),
+         advertiser_address, bluetooth::hci::AdvertiserAddressTypeToString(advertiser_address_type),
          advertising_sid);
     return ErrorCode::CONNECTION_ALREADY_EXISTS;
   }
@@ -1246,7 +1250,7 @@ ErrorCode LeController::LePeriodicAdvertisingCreateSyncCancel() {
   // by Host (0x44).
   if (IsLeEventUnmasked(SubeventCode::LE_PERIODIC_ADVERTISING_SYNC_ESTABLISHED_V1)) {
     ScheduleTask(0ms, [this] {
-      send_event_(bluetooth::hci::LePeriodicAdvertisingSyncEstablishedV1Builder::Create(
+      send_event_(bluetooth::hci::LePeriodicAdvertisingSyncEstablishedV1Builder(
               ErrorCode::OPERATION_CANCELLED_BY_HOST, 0, 0, AddressType::PUBLIC_DEVICE_ADDRESS,
               Address::kEmpty, bluetooth::hci::SecondaryPhyType::NO_PACKETS, 0,
               bluetooth::hci::ClockAccuracy::PPM_500));
@@ -1342,7 +1346,7 @@ ErrorCode LeController::LePeriodicAdvertisingSyncTransfer(uint16_t connection_ha
   auto const& sync = synchronized_.at(sync_handle);
   auto& connection = connections_.GetLeAclConnection(connection_handle);
 
-  SendLeLinkLayerPacket(model::packets::LlPeriodicSyncIndBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlPeriodicSyncIndBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           model::packets::PeriodicSyncType::SYNC_TRANSFER,
           static_cast<model::packets::AddressType>(sync.advertiser_address_type),
@@ -1376,7 +1380,7 @@ ErrorCode LeController::LePeriodicAdvertisingSetInfoTransfer(uint16_t connection
   model::packets::BigInfo big_info(num_bis, nse, iso_interval, bn, pto, irc, max_pdu, sdu_interval,
                                    max_sdu, phy, framing, encryption);
 
-  SendLeLinkLayerPacket(model::packets::LlPeriodicSyncIndBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlPeriodicSyncIndBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           model::packets::PeriodicSyncType::SET_INFO_TRANSFER,
           static_cast<model::packets::AddressType>(advertiser.advertising_address.GetAddressType()),
@@ -1856,13 +1860,13 @@ ErrorCode LeController::LeCreateConnectionCancel() {
   // code Unknown Connection Identifier (0x02).
   if (IsLeEventUnmasked(SubeventCode::LE_ENHANCED_CONNECTION_COMPLETE_V1)) {
     ScheduleTask(0ms, [this] {
-      send_event_(bluetooth::hci::LeEnhancedConnectionCompleteV1Builder::Create(
+      send_event_(bluetooth::hci::LeEnhancedConnectionCompleteV1Builder(
               ErrorCode::UNKNOWN_CONNECTION, 0, Role::CENTRAL, AddressType::PUBLIC_DEVICE_ADDRESS,
               Address(), Address(), Address(), 0, 0, 0, bluetooth::hci::ClockAccuracy::PPM_500));
     });
   } else if (IsLeEventUnmasked(SubeventCode::LE_CONNECTION_COMPLETE)) {
     ScheduleTask(0ms, [this] {
-      send_event_(bluetooth::hci::LeConnectionCompleteBuilder::Create(
+      send_event_(bluetooth::hci::LeConnectionCompleteBuilder(
               ErrorCode::UNKNOWN_CONNECTION, 0, Role::CENTRAL, AddressType::PUBLIC_DEVICE_ADDRESS,
               Address(), 0, 0, 0, bluetooth::hci::ClockAccuracy::PPM_500));
     });
@@ -2117,7 +2121,7 @@ ErrorCode LeController::LeReadRemoteTransmitPowerLevel(uint16_t connection_handl
 
   // TODO: RootCanal does not emulate transmit power, there is no active reporting yet.
   ScheduleTask(kNoDelayMs, [=, this]() {
-    send_event_(bluetooth::hci::LeTransmitPowerReportingBuilder::Create(
+    send_event_(bluetooth::hci::LeTransmitPowerReportingBuilder(
             ErrorCode::SUCCESS, connection_handle,
             bluetooth::hci::ReportingReason::READ_COMMAND_COMPLETE, phy,
             /*transmit_power_level*/ 0,
@@ -2322,7 +2326,7 @@ ErrorCode LeController::LeSubrateRequest(uint16_t connection_handle, uint16_t su
 
     // As Central, it is allowed to directly send
     // LL_SUBRATE_IND to update the parameters.
-    SendLeLinkLayerPacket(LlSubrateIndBuilder::Create(
+    SendLeLinkLayerPacket(LlSubrateIndBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::SUCCESS), subrate_max,
             /* subrate_base_event */ 0, max_latency, continuation_number, supervision_timeout));
@@ -2347,14 +2351,14 @@ ErrorCode LeController::LeSubrateRequest(uint16_t connection_handle, uint16_t su
 
     if (IsLeEventUnmasked(SubeventCode::LE_SUBRATE_CHANGE)) {
       ScheduleTask(kNoDelayMs, [=, this]() {
-        send_event_(bluetooth::hci::LeSubrateChangeBuilder::Create(
+        send_event_(bluetooth::hci::LeSubrateChangeBuilder(
                 ErrorCode::SUCCESS, connection_handle, subrate_max, max_latency,
                 continuation_number, supervision_timeout));
       });
     }
   } else {
     // Send LL_SUBRATE_REQ and wait for LL_SUBRATE_IND in return.
-    SendLeLinkLayerPacket(LlSubrateReqBuilder::Create(
+    SendLeLinkLayerPacket(LlSubrateReqBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(), subrate_min,
             subrate_max, max_latency, continuation_number, supervision_timeout));
   }
@@ -2364,16 +2368,16 @@ ErrorCode LeController::LeSubrateRequest(uint16_t connection_handle, uint16_t su
 
 void LeController::IncomingLlSubrateReq(LeAclConnection& connection,
                                         model::packets::LinkLayerPacketView incoming) {
-  auto subrate_req = model::packets::LlSubrateReqView::Create(incoming);
-  ASSERT(subrate_req.IsValid());
+  auto subrate_req = model::packets::LlSubrateReqView::Decode(incoming);
+  ASSERT(subrate_req.has_value());
   ASSERT(connection.role == bluetooth::hci::Role::CENTRAL);
 
   LeAclSubrateParameters subrate_parameters = connection.subrate_parameters;
-  uint16_t subrate_factor_min = subrate_req.GetSubrateFactorMin();
-  uint16_t subrate_factor_max = subrate_req.GetSubrateFactorMax();
-  uint16_t max_latency = subrate_req.GetMaxLatency();
-  uint16_t continuation_number = subrate_req.GetContinuationNumber();
-  uint16_t timeout = subrate_req.GetTimeout();
+  uint16_t subrate_factor_min = subrate_req->GetSubrateFactorMin();
+  uint16_t subrate_factor_max = subrate_req->GetSubrateFactorMax();
+  uint16_t max_latency = subrate_req->GetMaxLatency();
+  uint16_t continuation_number = subrate_req->GetContinuationNumber();
+  uint16_t timeout = subrate_req->GetTimeout();
 
   ErrorCode status = ErrorCode::SUCCESS;
 
@@ -2406,9 +2410,9 @@ void LeController::IncomingLlSubrateReq(LeAclConnection& connection,
   }
 
   if (status != ErrorCode::SUCCESS) {
-    SendLeLinkLayerPacket(LlSubrateIndBuilder::Create(connection.own_address.GetAddress(),
-                                                      connection.address.GetAddress(),
-                                                      static_cast<uint8_t>(status), 0, 0, 0, 0, 0));
+    SendLeLinkLayerPacket(LlSubrateIndBuilder(connection.own_address.GetAddress(),
+                                              connection.address.GetAddress(),
+                                              static_cast<uint8_t>(status), 0, 0, 0, 0, 0));
     return;
   }
 
@@ -2440,13 +2444,13 @@ void LeController::IncomingLlSubrateReq(LeAclConnection& connection,
 
   if (IsLeEventUnmasked(SubeventCode::LE_SUBRATE_CHANGE)) {
     ScheduleTask(kNoDelayMs, [=, this]() {
-      send_event_(bluetooth::hci::LeSubrateChangeBuilder::Create(
-              ErrorCode::SUCCESS, connection.handle, subrate_factor, perihperal_latency,
-              continuation_number, supervision_timeout));
+      send_event_(bluetooth::hci::LeSubrateChangeBuilder(ErrorCode::SUCCESS, connection.handle,
+                                                         subrate_factor, perihperal_latency,
+                                                         continuation_number, supervision_timeout));
     });
   }
 
-  SendLeLinkLayerPacket(LlSubrateIndBuilder::Create(
+  SendLeLinkLayerPacket(LlSubrateIndBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           static_cast<uint8_t>(status), subrate_factor, /* subrate_base_event */ 0,
           perihperal_latency, continuation_number, supervision_timeout));
@@ -2454,15 +2458,15 @@ void LeController::IncomingLlSubrateReq(LeAclConnection& connection,
 
 void LeController::IncomingLlSubrateInd(LeAclConnection& connection,
                                         model::packets::LinkLayerPacketView incoming) {
-  auto subrate_ind = model::packets::LlSubrateIndView::Create(incoming);
-  ASSERT(subrate_ind.IsValid());
+  auto subrate_ind = model::packets::LlSubrateIndView::Decode(incoming);
+  ASSERT(subrate_ind.has_value());
   ASSERT(connection.role == bluetooth::hci::Role::PERIPHERAL);
 
-  uint16_t subrate_factor = subrate_ind.GetSubrateFactor();
-  uint16_t latency = subrate_ind.GetLatency();
-  uint16_t continuation_number = subrate_ind.GetContinuationNumber();
-  uint16_t timeout = subrate_ind.GetTimeout();
-  ErrorCode status = static_cast<ErrorCode>(subrate_ind.GetStatus());
+  uint16_t subrate_factor = subrate_ind->GetSubrateFactor();
+  uint16_t latency = subrate_ind->GetLatency();
+  uint16_t continuation_number = subrate_ind->GetContinuationNumber();
+  uint16_t timeout = subrate_ind->GetTimeout();
+  ErrorCode status = static_cast<ErrorCode>(subrate_ind->GetStatus());
 
   if (status == ErrorCode::SUCCESS) {
     // Update the local connection parameters on success.
@@ -2474,8 +2478,8 @@ void LeController::IncomingLlSubrateInd(LeAclConnection& connection,
 
   if (IsLeEventUnmasked(SubeventCode::LE_SUBRATE_CHANGE)) {
     ScheduleTask(kNoDelayMs, [=, this]() {
-      send_event_(bluetooth::hci::LeSubrateChangeBuilder::Create(
-              status, connection.handle, subrate_factor, latency, continuation_number, timeout));
+      send_event_(bluetooth::hci::LeSubrateChangeBuilder(status, connection.handle, subrate_factor,
+                                                         latency, continuation_number, timeout));
     });
   }
 }
@@ -2505,7 +2509,7 @@ ErrorCode LeController::LeCsReadRemoteSupportedCapabilities(uint16_t connection_
     auto const& caps = connection.cs_parameters.remote_cs_capabilities.value();
     if (IsLeEventUnmasked(SubeventCode::LE_CS_READ_REMOTE_SUPPORTED_CAPABILITIES_COMPLETE)) {
       ScheduleTask(kNoDelayMs, [this, connection_handle = connection.handle, caps]() {
-        send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesCompleteBuilder::Create(
+        send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesCompleteBuilder(
                 ErrorCode::SUCCESS, connection_handle, caps.num_config_supported,
                 caps.max_consecutive_procedures_supported, caps.num_antennae_supported,
                 caps.max_antenna_paths_supported, caps.roles_supported, caps.modes_supported,
@@ -2608,15 +2612,15 @@ ErrorCode LeController::LeCsReadRemoteFaeTable(uint16_t connection_handle) {
       ScheduleTask(kNoDelayMs,
                    [this, connection_handle = connection.handle,
                     remote_fae_table = connection.cs_parameters.remote_fae_table.value()]() {
-                     send_event_(bluetooth::hci::LeCsReadRemoteFaeTableCompleteBuilder::Create(
+                     send_event_(bluetooth::hci::LeCsReadRemoteFaeTableCompleteBuilder(
                              ErrorCode::SUCCESS, connection_handle, remote_fae_table));
                    });
     }
     return ErrorCode::SUCCESS;
   }
 
-  SendLeLinkLayerPacket(model::packets::LlCsFaeReqBuilder::Create(
-          connection.own_address.GetAddress(), connection.address.GetAddress()));
+  SendLeLinkLayerPacket(model::packets::LlCsFaeReqBuilder(connection.own_address.GetAddress(),
+                                                          connection.address.GetAddress()));
 
   return ErrorCode::SUCCESS;
 }
@@ -3013,7 +3017,7 @@ ErrorCode LeController::LeCsCreateConfig(
   connection.cs_parameters.config_map[config_id] = new_config;
 
   if (create_context == bluetooth::hci::CsCreateContext::BOTH_LOCAL_AND_REMOTE_CONTROLLER) {
-    SendLeLinkLayerPacket(model::packets::LlCsConfigReqBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsConfigReqBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(), config_id,
             1 /* Create */, channel_map, channel_map_repetition,
             static_cast<uint8_t>(main_mode_type), static_cast<uint8_t>(sub_mode_type),
@@ -3026,7 +3030,7 @@ ErrorCode LeController::LeCsCreateConfig(
   } else if (create_context == bluetooth::hci::CsCreateContext::LOCAL_CONTROLLER_ONLY) {
     if (IsLeEventUnmasked(SubeventCode::LE_CS_CONFIG_COMPLETE)) {
       ScheduleTask(kNoDelayMs, [=, this]() {
-        send_event_(bluetooth::hci::LeCsConfigCompleteBuilder::Create(
+        send_event_(bluetooth::hci::LeCsConfigCompleteBuilder(
                 ErrorCode::SUCCESS, connection_handle, config_id,
                 bluetooth::hci::CsAction::CONFIG_CREATED, main_mode_type, sub_mode_type,
                 min_main_mode_steps, max_main_mode_steps, main_mode_repetition, mode_0_steps, role,
@@ -3072,7 +3076,7 @@ ErrorCode LeController::LeCsSetChannelClassification(
   std::vector<uint16_t> le_acl_handles = connections_.GetLeAclHandles();
   for (auto handle : le_acl_handles) {
     auto& connection = connections_.GetLeAclConnection(handle);
-    SendLeLinkLayerPacket(model::packets::LlCsChannelMapIndBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsChannelMapIndBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             channel_classification, 0 /* instant */));
 
@@ -3107,7 +3111,7 @@ ErrorCode LeController::LeCsRemoveConfig(uint16_t connection_handle, uint8_t con
 
   connection.cs_parameters.config_map.erase(it);
 
-  SendLeLinkLayerPacket(model::packets::LlCsConfigReqBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlCsConfigReqBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(), config_id,
           0 /* Delete */, std::array<uint8_t, 10>{} /* channel_map */,
           0 /* channel_map_repetition */, 1 /* main_mode_type */, 0xff /* sub_mode_type */,
@@ -3156,7 +3160,7 @@ ErrorCode LeController::LeCsSecurityEnable(uint16_t connection_handle) {
   connection.cs_parameters.in = cs_in_c;
   connection.cs_parameters.pv = cs_pv_c;
 
-  SendLeLinkLayerPacket(model::packets::LlCsSecurityEnableReqBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlCsSecurityEnableReqBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(), cs_iv_c, cs_in_c,
           cs_pv_c));
   return ErrorCode::SUCCESS;
@@ -3334,7 +3338,7 @@ ErrorCode LeController::LeCsProcedureEnable(uint16_t connection_handle, uint8_t 
 
   if (enable == bluetooth::hci::Enable::ENABLED) {
     const auto& params = cs_config.procedure_parameters.value();
-    SendLeLinkLayerPacket(model::packets::LlCsReqBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsReqBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(), config_id,
             0 /* conn_event_count */, 0 /* offset_min */, 0 /* offset_max */,
             params.max_procedure_len, 0 /* event_interval */, 1 /* subevents_per_event */,
@@ -3346,7 +3350,7 @@ ErrorCode LeController::LeCsProcedureEnable(uint16_t connection_handle, uint8_t 
     cs_config.enabled = true;
   } else if (enable == bluetooth::hci::Enable::DISABLED) {
     cs_config.enabled = false;
-    SendLeLinkLayerPacket(model::packets::LlCsTerminateReqBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsTerminateReqBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(), config_id,
             1 /* procedure_count */, static_cast<uint8_t>(ErrorCode::SUCCESS)));
   }
@@ -3356,8 +3360,8 @@ ErrorCode LeController::LeCsProcedureEnable(uint16_t connection_handle, uint8_t 
 
 void LeController::IncomingLlCsCapabilitiesReq(LeAclConnection& connection,
                                                model::packets::LinkLayerPacketView incoming) {
-  auto req = model::packets::LlCsCapabilitiesReqView::Create(incoming);
-  ASSERT(req.IsValid());
+  auto req = model::packets::LlCsCapabilitiesReqView::Decode(incoming);
+  ASSERT(req.has_value());
 
   if (!channel_sounding_host_support_) {
     SendLeLinkLayerPacket(CreateCsCapabilitiesResponse(
@@ -3378,54 +3382,54 @@ void LeController::IncomingLlCsCapabilitiesReq(LeAclConnection& connection,
   constexpr uint16_t kNoFaeMask = 0x0002;
   constexpr uint16_t kDefaultSubfeatures = 0;
   connection.cs_parameters.remote_cs_capabilities = CsLocalSupportedCapabilities{
-          .num_config_supported = req.GetNumConfigs(),
-          .max_consecutive_procedures_supported = req.GetMaxProceduresSupported(),
-          .num_antennae_supported = req.GetNumAnt(),
-          .max_antenna_paths_supported = req.GetMaxAntPath(),
-          .roles_supported = req.GetRole(),
-          .modes_supported = req.GetModeTypes(),
-          .rtt_capability = req.GetRttCapability(),
-          .rtt_aa_only_n = req.GetRttAaOnlyN(),
-          .rtt_sounding_n = req.GetRttSoundingN(),
-          .rtt_random_sequence_n = req.GetRttRandomSequenceN(),
-          .nadm_sounding_capability = req.GetNadmSoundingCapability(),
-          .nadm_random_capability = req.GetNadmRandomCapability(),
-          .cs_sync_phys_supported = req.GetCsSyncPhyCapability(),
-          .subfeatures_supported = req.GetNoFae() ? kNoFaeMask : kDefaultSubfeatures,
-          .t_ip1_times_supported = req.GetTIp1Capability(),
-          .t_ip2_times_supported = req.GetTIp2Capability(),
-          .t_fcs_times_supported = req.GetTFcsCapability(),
-          .t_pm_times_supported = req.GetTPmCapability(),
-          .t_sw_time_supported = req.GetTSw(),
-          .tx_snr_capability = req.GetTxSnrCapability()};
+          .num_config_supported = req->GetNumConfigs(),
+          .max_consecutive_procedures_supported = req->GetMaxProceduresSupported(),
+          .num_antennae_supported = req->GetNumAnt(),
+          .max_antenna_paths_supported = req->GetMaxAntPath(),
+          .roles_supported = req->GetRole(),
+          .modes_supported = req->GetModeTypes(),
+          .rtt_capability = req->GetRttCapability(),
+          .rtt_aa_only_n = req->GetRttAaOnlyN(),
+          .rtt_sounding_n = req->GetRttSoundingN(),
+          .rtt_random_sequence_n = req->GetRttRandomSequenceN(),
+          .nadm_sounding_capability = req->GetNadmSoundingCapability(),
+          .nadm_random_capability = req->GetNadmRandomCapability(),
+          .cs_sync_phys_supported = req->GetCsSyncPhyCapability(),
+          .subfeatures_supported = req->GetNoFae() ? kNoFaeMask : kDefaultSubfeatures,
+          .t_ip1_times_supported = req->GetTIp1Capability(),
+          .t_ip2_times_supported = req->GetTIp2Capability(),
+          .t_fcs_times_supported = req->GetTFcsCapability(),
+          .t_pm_times_supported = req->GetTPmCapability(),
+          .t_sw_time_supported = req->GetTSw(),
+          .tx_snr_capability = req->GetTxSnrCapability()};
   SendLeLinkLayerPacket(CreateCsCapabilitiesResponse(properties_, connection, status));
 
   // This event shall be generated when a locally initiated CS Capabilities Exchange procedure has
   // completed or when the local Controller has received an LL_CS_CAPABILITIES_REQ from the remote
   // Controller.
   if (IsLeEventUnmasked(SubeventCode::LE_CS_READ_REMOTE_SUPPORTED_CAPABILITIES_COMPLETE)) {
-    send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesCompleteBuilder::Create(
-            ErrorCode::SUCCESS, connection.handle, req.GetNumConfigs(),
-            req.GetMaxProceduresSupported(), req.GetNumAnt(), req.GetMaxAntPath(), req.GetRole(),
-            req.GetModeTypes(), req.GetRttCapability(), req.GetRttAaOnlyN(), req.GetRttSoundingN(),
-            req.GetRttRandomSequenceN(), req.GetNadmSoundingCapability(),
-            req.GetNadmRandomCapability(), req.GetCsSyncPhyCapability(),
+    send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesCompleteBuilder(
+            ErrorCode::SUCCESS, connection.handle, req->GetNumConfigs(),
+            req->GetMaxProceduresSupported(), req->GetNumAnt(), req->GetMaxAntPath(),
+            req->GetRole(), req->GetModeTypes(), req->GetRttCapability(), req->GetRttAaOnlyN(),
+            req->GetRttSoundingN(), req->GetRttRandomSequenceN(), req->GetNadmSoundingCapability(),
+            req->GetNadmRandomCapability(), req->GetCsSyncPhyCapability(),
             0,  // subfeatures_supported
-            req.GetTIp1Capability(), req.GetTIp2Capability(), req.GetTFcsCapability(),
-            req.GetTPmCapability(), req.GetTSw(), req.GetTxSnrCapability()));
+            req->GetTIp1Capability(), req->GetTIp2Capability(), req->GetTFcsCapability(),
+            req->GetTPmCapability(), req->GetTSw(), req->GetTxSnrCapability()));
   }
 }
 
 void LeController::IncomingLlCsCapabilitiesRsp(LeAclConnection& connection,
                                                model::packets::LinkLayerPacketView incoming) {
-  auto rsp = model::packets::LlCsCapabilitiesRspView::Create(incoming);
-  ASSERT(rsp.IsValid());
+  auto rsp = model::packets::LlCsCapabilitiesRspView::Decode(incoming);
+  ASSERT(rsp.has_value());
 
-  if (rsp.GetStatus() != static_cast<uint8_t>(ErrorCode::SUCCESS)) {
-    INFO(id_, "CS Capabilities Exchange failed with status 0x{:x}", rsp.GetStatus());
+  if (rsp->GetStatus() != static_cast<uint8_t>(ErrorCode::SUCCESS)) {
+    INFO(id_, "CS Capabilities Exchange failed with status 0x{:x}", rsp->GetStatus());
     if (IsLeEventUnmasked(SubeventCode::LE_CS_READ_REMOTE_SUPPORTED_CAPABILITIES_COMPLETE)) {
-      send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesCompleteBuilder::Create(
-              static_cast<ErrorCode>(rsp.GetStatus()), connection.handle,
+      send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesCompleteBuilder(
+              static_cast<ErrorCode>(rsp->GetStatus()), connection.handle,
               0 /* num_config_supported */, 0 /* max_consecutive_procedures_supported */,
               0 /* num_antennae_supported */, 0 /* max_antenna_paths_supported */,
               0 /* roles_supported */, 0 /* modes_supported */, 0 /* rtt_capability */,
@@ -3443,44 +3447,44 @@ void LeController::IncomingLlCsCapabilitiesRsp(LeAclConnection& connection,
   constexpr uint16_t kDefaultSubfeatures = 0;
 
   connection.cs_parameters.remote_cs_capabilities = CsLocalSupportedCapabilities{
-          .num_config_supported = rsp.GetNumConfigs(),
-          .max_consecutive_procedures_supported = rsp.GetMaxProceduresSupported(),
-          .num_antennae_supported = rsp.GetNumAnt(),
-          .max_antenna_paths_supported = rsp.GetMaxAntPath(),
-          .roles_supported = rsp.GetRole(),
-          .modes_supported = rsp.GetModeTypes(),
-          .rtt_capability = rsp.GetRttCapability(),
-          .rtt_aa_only_n = rsp.GetRttAaOnlyN(),
-          .rtt_sounding_n = rsp.GetRttSoundingN(),
-          .rtt_random_sequence_n = rsp.GetRttRandomSequenceN(),
-          .nadm_sounding_capability = rsp.GetNadmSoundingCapability(),
-          .nadm_random_capability = rsp.GetNadmRandomCapability(),
-          .cs_sync_phys_supported = rsp.GetCsSyncPhyCapability(),
-          .subfeatures_supported = rsp.GetNoFae() ? kNoFaeMask : kDefaultSubfeatures,
-          .t_ip1_times_supported = rsp.GetTIp1Capability(),
-          .t_ip2_times_supported = rsp.GetTIp2Capability(),
-          .t_fcs_times_supported = rsp.GetTFcsCapability(),
-          .t_pm_times_supported = rsp.GetTPmCapability(),
-          .t_sw_time_supported = rsp.GetTSw(),
-          .tx_snr_capability = rsp.GetTxSnrCapability()};
+          .num_config_supported = rsp->GetNumConfigs(),
+          .max_consecutive_procedures_supported = rsp->GetMaxProceduresSupported(),
+          .num_antennae_supported = rsp->GetNumAnt(),
+          .max_antenna_paths_supported = rsp->GetMaxAntPath(),
+          .roles_supported = rsp->GetRole(),
+          .modes_supported = rsp->GetModeTypes(),
+          .rtt_capability = rsp->GetRttCapability(),
+          .rtt_aa_only_n = rsp->GetRttAaOnlyN(),
+          .rtt_sounding_n = rsp->GetRttSoundingN(),
+          .rtt_random_sequence_n = rsp->GetRttRandomSequenceN(),
+          .nadm_sounding_capability = rsp->GetNadmSoundingCapability(),
+          .nadm_random_capability = rsp->GetNadmRandomCapability(),
+          .cs_sync_phys_supported = rsp->GetCsSyncPhyCapability(),
+          .subfeatures_supported = rsp->GetNoFae() ? kNoFaeMask : kDefaultSubfeatures,
+          .t_ip1_times_supported = rsp->GetTIp1Capability(),
+          .t_ip2_times_supported = rsp->GetTIp2Capability(),
+          .t_fcs_times_supported = rsp->GetTFcsCapability(),
+          .t_pm_times_supported = rsp->GetTPmCapability(),
+          .t_sw_time_supported = rsp->GetTSw(),
+          .tx_snr_capability = rsp->GetTxSnrCapability()};
 
   if (IsLeEventUnmasked(SubeventCode::LE_CS_READ_REMOTE_SUPPORTED_CAPABILITIES_COMPLETE)) {
-    send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesCompleteBuilder::Create(
-            ErrorCode::SUCCESS, connection.handle, rsp.GetNumConfigs(),
-            rsp.GetMaxProceduresSupported(), rsp.GetNumAnt(), rsp.GetMaxAntPath(), rsp.GetRole(),
-            rsp.GetModeTypes(), rsp.GetRttCapability(), rsp.GetRttAaOnlyN(), rsp.GetRttSoundingN(),
-            rsp.GetRttRandomSequenceN(), rsp.GetNadmSoundingCapability(),
-            rsp.GetNadmRandomCapability(), rsp.GetCsSyncPhyCapability(),
+    send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesCompleteBuilder(
+            ErrorCode::SUCCESS, connection.handle, rsp->GetNumConfigs(),
+            rsp->GetMaxProceduresSupported(), rsp->GetNumAnt(), rsp->GetMaxAntPath(),
+            rsp->GetRole(), rsp->GetModeTypes(), rsp->GetRttCapability(), rsp->GetRttAaOnlyN(),
+            rsp->GetRttSoundingN(), rsp->GetRttRandomSequenceN(), rsp->GetNadmSoundingCapability(),
+            rsp->GetNadmRandomCapability(), rsp->GetCsSyncPhyCapability(),
             0,  // subfeatures_supported
-            rsp.GetTIp1Capability(), rsp.GetTIp2Capability(), rsp.GetTFcsCapability(),
-            rsp.GetTPmCapability(), rsp.GetTSw(), rsp.GetTxSnrCapability()));
+            rsp->GetTIp1Capability(), rsp->GetTIp2Capability(), rsp->GetTFcsCapability(),
+            rsp->GetTPmCapability(), rsp->GetTSw(), rsp->GetTxSnrCapability()));
   }
 }
 
 void LeController::IncomingLlCsFaeReq(LeAclConnection& connection,
                                       model::packets::LinkLayerPacketView incoming) {
-  auto req = model::packets::LlCsFaeReqView::Create(incoming);
-  ASSERT(req.IsValid());
+  auto req = model::packets::LlCsFaeReqView::Decode(incoming);
+  ASSERT(req.has_value());
 
   // If a remote Link Layer sends an LL_CS_FAE_REQ PDU when the Channel Sounding (Host Support)
   // feature bit is not set in the local Link Layer, then the local Link Layer shall send an
@@ -3488,7 +3492,7 @@ void LeController::IncomingLlCsFaeReq(LeAclConnection& connection,
   // Feature (0x1A).
   if (!channel_sounding_host_support_) {
     INFO(id_, "Rejecting LL_CS_FAE_REQ because CS Host Support is disabled");
-    SendLeLinkLayerPacket(model::packets::LlCsFaeRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsFaeRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_REMOTE_OR_LMP_FEATURE),
             {} /* remote_fae_table */));
@@ -3499,38 +3503,38 @@ void LeController::IncomingLlCsFaeReq(LeAclConnection& connection,
   for (size_t i = 0; i < remote_fae_table.size(); i++) {
     remote_fae_table[i] = i + 1;
   }
-  SendLeLinkLayerPacket(model::packets::LlCsFaeRspBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlCsFaeRspBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           static_cast<uint8_t>(ErrorCode::SUCCESS), remote_fae_table));
 }
 
 void LeController::IncomingLlCsFaeRsp(LeAclConnection& connection,
                                       model::packets::LinkLayerPacketView incoming) {
-  auto rsp = model::packets::LlCsFaeRspView::Create(incoming);
-  ASSERT(rsp.IsValid());
+  auto rsp = model::packets::LlCsFaeRspView::Decode(incoming);
+  ASSERT(rsp.has_value());
 
-  if (rsp.GetStatus() != static_cast<uint8_t>(ErrorCode::SUCCESS)) {
-    INFO(id_, "CS FAE Table Request failed with status 0x{:x}", rsp.GetStatus());
+  if (rsp->GetStatus() != static_cast<uint8_t>(ErrorCode::SUCCESS)) {
+    INFO(id_, "CS FAE Table Request failed with status 0x{:x}", rsp->GetStatus());
     if (IsLeEventUnmasked(SubeventCode::LE_CS_READ_REMOTE_FAE_TABLE_COMPLETE)) {
-      send_event_(bluetooth::hci::LeCsReadRemoteFaeTableCompleteBuilder::Create(
-              static_cast<ErrorCode>(rsp.GetStatus()), connection.handle,
+      send_event_(bluetooth::hci::LeCsReadRemoteFaeTableCompleteBuilder(
+              static_cast<ErrorCode>(rsp->GetStatus()), connection.handle,
               {} /* remote_fae_table */));
     }
     return;
   }
 
-  connection.cs_parameters.remote_fae_table = rsp.GetRemoteFaeTable();
+  connection.cs_parameters.remote_fae_table = rsp->GetRemoteFaeTable();
 
   if (IsLeEventUnmasked(SubeventCode::LE_CS_READ_REMOTE_FAE_TABLE_COMPLETE)) {
-    send_event_(bluetooth::hci::LeCsReadRemoteFaeTableCompleteBuilder::Create(
-            ErrorCode::SUCCESS, connection.handle, rsp.GetRemoteFaeTable()));
+    send_event_(bluetooth::hci::LeCsReadRemoteFaeTableCompleteBuilder(
+            ErrorCode::SUCCESS, connection.handle, rsp->GetRemoteFaeTable()));
   }
 }
 
 void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
                                          model::packets::LinkLayerPacketView incoming) {
-  auto req = model::packets::LlCsConfigReqView::Create(incoming);
-  ASSERT(req.IsValid());
+  auto req = model::packets::LlCsConfigReqView::Decode(incoming);
+  ASSERT(req.has_value());
 
   // If the remote Link Layer sends an LL_CS_CONFIG_REQ PDU when the Channel Sounding (Host
   // Support) feature bit is not set in the local Link Layer, then the local Link Layer shall send
@@ -3538,7 +3542,7 @@ void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
   // Feature (0x1A).
   if (!channel_sounding_host_support_) {
     INFO(id_, "Rejecting LL_CS_CONFIG_REQ because CS Host Support is disabled");
-    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_REMOTE_OR_LMP_FEATURE), 0 /* config_id */));
     return;
@@ -3554,17 +3558,17 @@ void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
   // Peer role in PDU is what the peer *selected for itself*.
   // If peer says 0 (Initiator), we must accept 1 (Reflector).
   // If peer says 1 (Reflector), we must accept 0 (Initiator).
-  uint8_t peer_role = req.GetRole();
+  uint8_t peer_role = req->GetRole();
   bool role_supported =
           local_caps.roles_supported &
           ((peer_role == static_cast<uint8_t>(bluetooth::hci::CsRolesSupported::INITIATOR))
                    ? static_cast<uint8_t>(bluetooth::hci::CsRolesSupported::REFLECTOR)
                    : static_cast<uint8_t>(bluetooth::hci::CsRolesSupported::INITIATOR));
-  auto config_id = req.GetConfigId();
+  auto config_id = req->GetConfigId();
 
   if (!role_supported) {
     INFO(id_, "Rejecting LL_CS_CONFIG_REQ because role {} is not supported", peer_role);
-    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_LMP_OR_LL_PARAMETER), config_id));
     return;
@@ -3584,11 +3588,11 @@ void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
     return false;
   };
 
-  if (!check_mode_supported(static_cast<bluetooth::hci::CsMainModeType>(req.GetMainModeType()),
+  if (!check_mode_supported(static_cast<bluetooth::hci::CsMainModeType>(req->GetMainModeType()),
                             local_caps.modes_supported)) {
     INFO(id_, "Rejecting LL_CS_CONFIG_REQ because main mode {} is not supported",
-         req.GetMainModeType());
-    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+         req->GetMainModeType());
+    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_LMP_OR_LL_PARAMETER), config_id));
     return;
@@ -3596,18 +3600,18 @@ void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
 
   // Currently we support only Mode 3, so submode should be either None or Mode 2 (see [Vol 6] Part
   // H, Table 4.11 of [Vol 6] Part H, Section 4.4.2 for valid combinations).
-  if (!(req.GetSubModeType() == static_cast<uint8_t>(bluetooth::hci::CsSubModeType::UNUSED) ||
-        req.GetSubModeType() == static_cast<uint8_t>(bluetooth::hci::CsSubModeType::MODE_2))) {
+  if (!(req->GetSubModeType() == static_cast<uint8_t>(bluetooth::hci::CsSubModeType::UNUSED) ||
+        req->GetSubModeType() == static_cast<uint8_t>(bluetooth::hci::CsSubModeType::MODE_2))) {
     INFO(id_, "Rejecting LL_CS_CONFIG_REQ because sub mode {} is not supported",
-         req.GetSubModeType());
-    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+         req->GetSubModeType());
+    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_LMP_OR_LL_PARAMETER), config_id));
     return;
   }
 
   bool rtt_supported = false;
-  switch (req.GetRttType()) {
+  switch (req->GetRttType()) {
     case 0x00:  // AA Only
       rtt_supported = local_caps.rtt_aa_only_n != 0;
       break;
@@ -3624,15 +3628,15 @@ void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
   }
 
   if (!rtt_supported) {
-    INFO(id_, "Rejecting LL_CS_CONFIG_REQ because rtt type {} is not supported", req.GetRttType());
-    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+    INFO(id_, "Rejecting LL_CS_CONFIG_REQ because rtt type {} is not supported", req->GetRttType());
+    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_LMP_OR_LL_PARAMETER), config_id));
     return;
   }
 
   bool phy_supported = false;
-  switch (req.GetCsSyncPhy()) {
+  switch (req->GetCsSyncPhy()) {
     case 0x01:  // LE 1M PHY
       // LE 1M PHY is mandatory if CS is supported, and has no capability bit.
       phy_supported = true;
@@ -3649,63 +3653,63 @@ void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
 
   if (!phy_supported) {
     INFO(id_, "Rejecting LL_CS_CONFIG_REQ because cs sync phy {} is not supported",
-         req.GetCsSyncPhy());
-    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+         req->GetCsSyncPhy());
+    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_LMP_OR_LL_PARAMETER), config_id));
     return;
   }
 
-  auto channel_selection_type = req.GetChannelSelectionType();
+  auto channel_selection_type = req->GetChannelSelectionType();
   if (!(channel_selection_type == 0x01 || channel_selection_type == 0x00)) {
     INFO(id_, "Rejecting LL_CS_CONFIG_REQ because channel selection type {} is not supported",
-         req.GetChannelSelectionType());
-    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+         req->GetChannelSelectionType());
+    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_LMP_OR_LL_PARAMETER), config_id));
     return;
   }
 
-  auto ch3c_shape = req.GetCh3CShape();
+  auto ch3c_shape = req->GetCh3cShape();
   if (ch3c_shape != 0x00 && ch3c_shape != 0x01) {
     // Onlly Hat and X-Shapes are allowed.
     INFO(id_, "Rejecting LL_CS_CONFIG_REQ because channel 3C shape {} is not supported",
          ch3c_shape);
-    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_LMP_OR_LL_PARAMETER), config_id));
     return;
   }
 
-  auto ch3c_jump = req.GetCh3CJump();
+  auto ch3c_jump = req->GetCh3cJump();
   if (!(ch3c_jump >= 0x02 && ch3c_jump <= 0x08)) {
     // Only 0x02 to 0x08 are allowed.
     INFO(id_, "Rejecting LL_CS_CONFIG_REQ because channel 3C jump {} is not supported", ch3c_jump);
-    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_LMP_OR_LL_PARAMETER), config_id));
     return;
   }
 
-  uint8_t action = req.GetAction();
+  uint8_t action = req->GetAction();
   uint8_t local_role = (peer_role == 0) ? 1 : 0;
 
   if (action == 1) {  // Create/Update
     LeCsConfig new_config = {.config_id = config_id,
-                             .channel_map = req.GetChannelMap(),
-                             .channel_map_repetition = req.GetChannelMapRepetition(),
-                             .main_mode_type = req.GetMainModeType(),
-                             .sub_mode_type = req.GetSubModeType(),
-                             .min_main_mode_steps = req.GetMinMainModeSteps(),
-                             .max_main_mode_steps = req.GetMaxMainModeSteps(),
-                             .main_mode_repetition = req.GetMainModeRepetition(),
-                             .mode_0_steps = req.GetMode0Steps(),
-                             .cs_sync_phy = req.GetCsSyncPhy(),
-                             .rtt_type = req.GetRttType(),
+                             .channel_map = req->GetChannelMap(),
+                             .channel_map_repetition = req->GetChannelMapRepetition(),
+                             .main_mode_type = req->GetMainModeType(),
+                             .sub_mode_type = req->GetSubModeType(),
+                             .min_main_mode_steps = req->GetMinMainModeSteps(),
+                             .max_main_mode_steps = req->GetMaxMainModeSteps(),
+                             .main_mode_repetition = req->GetMainModeRepetition(),
+                             .mode_0_steps = req->GetMode0Steps(),
+                             .cs_sync_phy = req->GetCsSyncPhy(),
+                             .rtt_type = req->GetRttType(),
                              .role = local_role,
-                             .channel_selection_type = req.GetChannelSelectionType(),
-                             .ch3c_shape = req.GetCh3CShape(),
-                             .ch3c_jump = req.GetCh3CJump()};
+                             .channel_selection_type = req->GetChannelSelectionType(),
+                             .ch3c_shape = req->GetCh3cShape(),
+                             .ch3c_jump = req->GetCh3cJump()};
 
     auto it = connection.cs_parameters.config_map.find(config_id);
     if (it != connection.cs_parameters.config_map.end()) {
@@ -3723,7 +3727,7 @@ void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
   }
 
   // Send Response
-  SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlCsConfigRspBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           static_cast<uint8_t>(ErrorCode::SUCCESS), config_id));
 
@@ -3743,22 +3747,22 @@ void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
       bluetooth::hci::CsCh3cShape shape = bluetooth::hci::CsCh3cShape::HAT_SHAPE;
 
       if (action_type == bluetooth::hci::CsAction::CONFIG_CREATED) {
-        main_mode = static_cast<bluetooth::hci::CsMainModeType>(req.GetMainModeType());
-        sub_mode = static_cast<bluetooth::hci::CsSubModeType>(req.GetSubModeType());
+        main_mode = static_cast<bluetooth::hci::CsMainModeType>(req->GetMainModeType());
+        sub_mode = static_cast<bluetooth::hci::CsSubModeType>(req->GetSubModeType());
         role = static_cast<bluetooth::hci::CsRole>(local_role);
-        rtt = static_cast<bluetooth::hci::CsRttType>(req.GetRttType());
-        sync_phy = static_cast<bluetooth::hci::CsSyncPhy>(req.GetCsSyncPhy());
+        rtt = static_cast<bluetooth::hci::CsRttType>(req->GetRttType());
+        sync_phy = static_cast<bluetooth::hci::CsSyncPhy>(req->GetCsSyncPhy());
         channel_selection =
-                static_cast<bluetooth::hci::CsChannelSelectionType>(req.GetChannelSelectionType());
-        shape = static_cast<bluetooth::hci::CsCh3cShape>(req.GetCh3CShape());
+                static_cast<bluetooth::hci::CsChannelSelectionType>(req->GetChannelSelectionType());
+        shape = static_cast<bluetooth::hci::CsCh3cShape>(req->GetCh3cShape());
       }
 
-      return bluetooth::hci::LeCsConfigCompleteBuilder::Create(
+      return bluetooth::hci::LeCsConfigCompleteBuilder(
               ErrorCode::SUCCESS, connection.handle, config_id, action_type, main_mode, sub_mode,
-              req.GetMinMainModeSteps(), req.GetMaxMainModeSteps(), req.GetMainModeRepetition(),
-              req.GetMode0Steps(), role, rtt, sync_phy, req.GetChannelMap(),
-              req.GetChannelMapRepetition(), channel_selection, shape, 0 /*reserved*/,
-              req.GetCh3CJump(), req.GetTIp1(), req.GetTIp2(), req.GetTFcs(), req.GetTPm());
+              req->GetMinMainModeSteps(), req->GetMaxMainModeSteps(), req->GetMainModeRepetition(),
+              req->GetMode0Steps(), role, rtt, sync_phy, req->GetChannelMap(),
+              req->GetChannelMapRepetition(), channel_selection, shape, 0 /*reserved*/,
+              req->GetCh3cJump(), req->GetTIp1(), req->GetTIp2(), req->GetTFcs(), req->GetTPm());
     };
 
     bluetooth::hci::CsAction final_action = (action == 1)
@@ -3771,12 +3775,12 @@ void LeController::IncomingLlCsConfigReq(LeAclConnection& connection,
 
 void LeController::IncomingLlCsConfigRsp(LeAclConnection& connection,
                                          model::packets::LinkLayerPacketView incoming) {
-  auto rsp = model::packets::LlCsConfigRspView::Create(incoming);
-  ASSERT(rsp.IsValid());
+  auto rsp = model::packets::LlCsConfigRspView::Decode(incoming);
+  ASSERT(rsp.has_value());
 
-  auto error_code = static_cast<ErrorCode>(rsp.GetStatus());
+  auto error_code = static_cast<ErrorCode>(rsp->GetStatus());
 
-  uint8_t config_id = rsp.GetConfigId();
+  uint8_t config_id = rsp->GetConfigId();
 
   // Find the config to determine if it was a create or remove action for the event.
   auto it = connection.cs_parameters.config_map.find(config_id);
@@ -3784,7 +3788,7 @@ void LeController::IncomingLlCsConfigRsp(LeAclConnection& connection,
   if (it == connection.cs_parameters.config_map.end()) {
     DEBUG("Config removed or never existed (fallback)!");
     if (IsLeEventUnmasked(SubeventCode::LE_CS_CONFIG_COMPLETE)) {
-      send_event_(bluetooth::hci::LeCsConfigCompleteBuilder::Create(
+      send_event_(bluetooth::hci::LeCsConfigCompleteBuilder(
               error_code, connection.handle, config_id, bluetooth::hci::CsAction::CONFIG_REMOVED,
               bluetooth::hci::CsMainModeType::MODE_1, bluetooth::hci::CsSubModeType::UNUSED,
               0 /*min_main_mode_steps*/, 0 /*max_main_mode_steps*/, 0 /*main_mode_repetition*/,
@@ -3804,7 +3808,7 @@ void LeController::IncomingLlCsConfigRsp(LeAclConnection& connection,
   }
 
   if (IsLeEventUnmasked(SubeventCode::LE_CS_CONFIG_COMPLETE)) {
-    send_event_(bluetooth::hci::LeCsConfigCompleteBuilder::Create(
+    send_event_(bluetooth::hci::LeCsConfigCompleteBuilder(
             error_code, connection.handle, config_id, bluetooth::hci::CsAction::CONFIG_CREATED,
             static_cast<bluetooth::hci::CsMainModeType>(config.main_mode_type),
             static_cast<bluetooth::hci::CsSubModeType>(config.sub_mode_type),
@@ -3821,8 +3825,8 @@ void LeController::IncomingLlCsConfigRsp(LeAclConnection& connection,
 
 void LeController::IncomingLlCsSecurityReq(LeAclConnection& connection,
                                            model::packets::LinkLayerPacketView incoming) {
-  auto req = model::packets::LlCsSecurityEnableReqView::Create(incoming);
-  ASSERT(req.IsValid());
+  auto req = model::packets::LlCsSecurityEnableReqView::Decode(incoming);
+  ASSERT(req.has_value());
 
   auto status = ErrorCode::SUCCESS;
 
@@ -3843,7 +3847,7 @@ void LeController::IncomingLlCsSecurityReq(LeAclConnection& connection,
   }
 
   if (status != ErrorCode::SUCCESS) {
-    SendLeLinkLayerPacket(model::packets::LlCsSecurityEnableRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsSecurityEnableRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(status), 0 /*cs_iv_p*/, 0 /*cs_in_p*/, 0 /*cs_pv_p*/));
     return;
@@ -3858,51 +3862,51 @@ void LeController::IncomingLlCsSecurityReq(LeAclConnection& connection,
   connection.cs_parameters.pv = cs_pv_p;
   connection.cs_parameters.security_enabled = true;
 
-  SendLeLinkLayerPacket(model::packets::LlCsSecurityEnableRspBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlCsSecurityEnableRspBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           static_cast<uint8_t>(status), cs_iv_p, cs_in_p, cs_pv_p));
 
   if (IsLeEventUnmasked(SubeventCode::LE_CS_SECURITY_ENABLE_COMPLETE)) {
     ScheduleTask(kNoDelayMs, [this, connection_handle = connection.handle]() {
-      send_event_(bluetooth::hci::LeCsSecurityEnableCompleteBuilder::Create(ErrorCode::SUCCESS,
-                                                                            connection_handle));
+      send_event_(bluetooth::hci::LeCsSecurityEnableCompleteBuilder(ErrorCode::SUCCESS,
+                                                                    connection_handle));
     });
   }
 }
 
 void LeController::IncomingLlCsSecurityRsp(LeAclConnection& connection,
                                            model::packets::LinkLayerPacketView incoming) {
-  auto rsp = model::packets::LlCsSecurityEnableRspView::Create(incoming);
-  ASSERT(rsp.IsValid());
+  auto rsp = model::packets::LlCsSecurityEnableRspView::Decode(incoming);
+  ASSERT(rsp.has_value());
 
-  auto status = rsp.GetStatus();
+  auto status = rsp->GetStatus();
   if (status != static_cast<uint8_t>(ErrorCode::SUCCESS)) {
     INFO("CS Security Enable Complete failed with status: {}", status);
     if (IsLeEventUnmasked(SubeventCode::LE_CS_SECURITY_ENABLE_COMPLETE)) {
-      send_event_(bluetooth::hci::LeCsSecurityEnableCompleteBuilder::Create(
-              static_cast<ErrorCode>(status), connection.handle));
+      send_event_(bluetooth::hci::LeCsSecurityEnableCompleteBuilder(static_cast<ErrorCode>(status),
+                                                                    connection.handle));
     }
     return;
   }
 
   connection.cs_parameters.security_enabled = true;
   if (IsLeEventUnmasked(SubeventCode::LE_CS_SECURITY_ENABLE_COMPLETE)) {
-    send_event_(bluetooth::hci::LeCsSecurityEnableCompleteBuilder::Create(ErrorCode::SUCCESS,
-                                                                          connection.handle));
+    send_event_(bluetooth::hci::LeCsSecurityEnableCompleteBuilder(ErrorCode::SUCCESS,
+                                                                  connection.handle));
   }
 }
 
 void LeController::IncomingLlCsReq(LeAclConnection& connection,
                                    model::packets::LinkLayerPacketView incoming) {
-  auto req = model::packets::LlCsReqView::Create(incoming);
-  ASSERT(req.IsValid());
+  auto req = model::packets::LlCsReqView::Decode(incoming);
+  ASSERT(req.has_value());
 
   // If the remote Link Layer sends an LL_CS_REQ PDU when the Channel Sounding (Host Support)
   // feature bit is not set in the local Link Layer, the local Link Layer shall send an
   // LL_REJECT_EXT_IND PDU with the error code Unsupported Remote Feature / Unsupported LMP
   // Feature (0x1A).
   if (!channel_sounding_host_support_) {
-    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_REMOTE_OR_LMP_FEATURE), 0 /* config_id */,
             0 /* conn_event_count */, 0 /* offset_min */, 0 /* offset_max */,
@@ -3914,10 +3918,10 @@ void LeController::IncomingLlCsReq(LeAclConnection& connection,
   //  If the CS configuration ID received during the CS Start procedure is not properly created,
   //  then the receiving Link Layer shall immediately respond with an LL_REJECT_EXT_IND PDU with
   //  the error code Invalid LL Parameters (0x1E).
-  auto config_id = req.GetConfigId();
+  auto config_id = req->GetConfigId();
   auto it = connection.cs_parameters.config_map.find(config_id);
   if (it == connection.cs_parameters.config_map.end()) {
-    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::INVALID_LMP_OR_LL_PARAMETERS), 0 /* config_id */,
             0 /* conn_event_count */, 0 /* offset_min */, 0 /* offset_max */,
@@ -3927,7 +3931,7 @@ void LeController::IncomingLlCsReq(LeAclConnection& connection,
   }
 
   if (connection.cs_parameters.iv == 0) {
-    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::PIN_OR_KEY_MISSING), config_id,
             0 /* conn_event_count */, 0 /* offset_min */, 0 /* offset_max */,
@@ -3937,7 +3941,7 @@ void LeController::IncomingLlCsReq(LeAclConnection& connection,
   }
 
   if (!connection.cs_parameters.remote_fae_table.has_value()) {
-    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::COMMAND_DISALLOWED), config_id,
             0 /* conn_event_count */, 0 /* offset_min */, 0 /* offset_max */,
@@ -3951,33 +3955,33 @@ void LeController::IncomingLlCsReq(LeAclConnection& connection,
   // LL_CS_RSP PDU.
   if (connection.role == bluetooth::hci::Role::PERIPHERAL) {
     it->second.procedure_parameters = LeCsProcedureParameters{
-            .max_procedure_len = req.GetMaxProcedureLen(),
-            .min_procedure_interval = req.GetProcedureInterval(),
-            .max_procedure_interval = req.GetProcedureInterval(),
-            .max_procedure_count = req.GetProcedureCount(),
-            .min_subevent_len = req.GetSubeventLen(),
-            .max_subevent_len = req.GetSubeventLen(),
-            .tone_antenna_config_selection = req.GetAci(),
-            .phy = static_cast<bluetooth::hci::CsPhy>(req.GetPhy()),
-            .tx_power_delta = static_cast<uint8_t>(req.GetPwrDelta()),
+            .max_procedure_len = req->GetMaxProcedureLen(),
+            .min_procedure_interval = req->GetProcedureInterval(),
+            .max_procedure_interval = req->GetProcedureInterval(),
+            .max_procedure_count = req->GetProcedureCount(),
+            .min_subevent_len = req->GetSubeventLen(),
+            .max_subevent_len = req->GetSubeventLen(),
+            .tone_antenna_config_selection = req->GetAci(),
+            .phy = static_cast<bluetooth::hci::CsPhy>(req->GetPhy()),
+            .tx_power_delta = static_cast<uint8_t>(req->GetPwrDelta()),
             .preferred_peer_antenna =
-                    static_cast<bluetooth::hci::CsPreferredPeerAntenna>(req.GetPreferredPeerAnt()),
-            .snr_control_initiator = static_cast<bluetooth::hci::CsSnrControl>(req.GetTxSnrI()),
-            .snr_control_reflector = static_cast<bluetooth::hci::CsSnrControl>(req.GetTxSnrR())};
+                    static_cast<bluetooth::hci::CsPreferredPeerAntenna>(req->GetPreferredPeerAnt()),
+            .snr_control_initiator = static_cast<bluetooth::hci::CsSnrControl>(req->GetTxSnrI()),
+            .snr_control_reflector = static_cast<bluetooth::hci::CsSnrControl>(req->GetTxSnrR())};
 
-    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsRspBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
-            static_cast<uint8_t>(ErrorCode::SUCCESS), config_id, req.GetConnEventCount(),
-            req.GetOffsetMin(), req.GetOffsetMax(), req.GetEventInterval(),
-            req.GetSubeventsPerEvent(), req.GetSubeventInterval(), req.GetSubeventLen(),
-            req.GetAci(), req.GetPhy(), req.GetPwrDelta()));
+            static_cast<uint8_t>(ErrorCode::SUCCESS), config_id, req->GetConnEventCount(),
+            req->GetOffsetMin(), req->GetOffsetMax(), req->GetEventInterval(),
+            req->GetSubeventsPerEvent(), req->GetSubeventInterval(), req->GetSubeventLen(),
+            req->GetAci(), req->GetPhy(), req->GetPwrDelta()));
   } else {
-    SendLeLinkLayerPacket(model::packets::LlCsIndBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsIndBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
-            static_cast<uint8_t>(ErrorCode::SUCCESS), config_id, req.GetConnEventCount(),
-            req.GetOffsetMin(), req.GetEventInterval(), req.GetSubeventsPerEvent(),
-            req.GetSubeventInterval(), req.GetSubeventLen(), req.GetAci(), req.GetPhy(),
-            req.GetPwrDelta()));
+            static_cast<uint8_t>(ErrorCode::SUCCESS), config_id, req->GetConnEventCount(),
+            req->GetOffsetMin(), req->GetEventInterval(), req->GetSubeventsPerEvent(),
+            req->GetSubeventInterval(), req->GetSubeventLen(), req->GetAci(), req->GetPhy(),
+            req->GetPwrDelta()));
 
     // This event shall be generated when the local or remote Controller has scheduled a new CS
     // procedure measurement or disabled an ongoing CS procedure measurement as a result of an
@@ -3999,14 +4003,14 @@ void LeController::IncomingLlCsReq(LeAclConnection& connection,
         max_procedure_count = params.max_procedure_count;
         max_procedure_len = params.max_procedure_len;
       } else {
-        tone_antenna_config_selection = req.GetAci();
-        tx_power_delta = req.GetPwrDelta();
+        tone_antenna_config_selection = req->GetAci();
+        tx_power_delta = req->GetPwrDelta();
       }
 
-      send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder::Create(
+      send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder(
               ErrorCode::SUCCESS, connection.handle, config_id, bluetooth::hci::Enable::ENABLED,
-              tone_antenna_config_selection, tx_power_delta, req.GetSubeventLen(),
-              req.GetSubeventsPerEvent(), req.GetSubeventInterval(), req.GetEventInterval(),
+              tone_antenna_config_selection, tx_power_delta, req->GetSubeventLen(),
+              req->GetSubeventsPerEvent(), req->GetSubeventInterval(), req->GetEventInterval(),
               min_procedure_interval, max_procedure_count, max_procedure_len));
     }
 
@@ -4027,10 +4031,10 @@ void LeController::IncomingLlCsRsp(LeAclConnection& connection,
     return;
   }
 
-  auto rsp = model::packets::LlCsRspView::Create(incoming);
-  ASSERT(rsp.IsValid());
+  auto rsp = model::packets::LlCsRspView::Decode(incoming);
+  ASSERT(rsp.has_value());
 
-  uint8_t config_id = rsp.GetConfigId();
+  uint8_t config_id = rsp->GetConfigId();
   auto config_it = connection.cs_parameters.config_map.find(config_id);
   // If the receiving Link Layer is in the Peripheral role
   // This packet is sent by Peripheral to Central.
@@ -4041,12 +4045,12 @@ void LeController::IncomingLlCsRsp(LeAclConnection& connection,
     // it shall either prepare to start the CS procedure by replying with an LL_CS_IND PDU or it
     // shall cancel the CS Start procedure by replying with an LL_REJECT_EXT_IND PDU with the
     // appropriate error code.
-    SendLeLinkLayerPacket(model::packets::LlCsIndBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LlCsIndBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
-            static_cast<uint8_t>(ErrorCode::SUCCESS), rsp.GetConfigId(), rsp.GetConnEventCount(),
-            rsp.GetOffsetMin(), rsp.GetEventInterval(), rsp.GetSubeventsPerEvent(),
-            rsp.GetSubeventInterval(), rsp.GetSubeventLen(), rsp.GetAci(), rsp.GetPhy(),
-            rsp.GetPwrDelta()));
+            static_cast<uint8_t>(ErrorCode::SUCCESS), rsp->GetConfigId(), rsp->GetConnEventCount(),
+            rsp->GetOffsetMin(), rsp->GetEventInterval(), rsp->GetSubeventsPerEvent(),
+            rsp->GetSubeventInterval(), rsp->GetSubeventLen(), rsp->GetAci(), rsp->GetPhy(),
+            rsp->GetPwrDelta()));
 
     if (IsLeEventUnmasked(SubeventCode::LE_CS_PROCEDURE_ENABLE_COMPLETE)) {
       if (config_it != connection.cs_parameters.config_map.end()) {
@@ -4064,17 +4068,17 @@ void LeController::IncomingLlCsRsp(LeAclConnection& connection,
           max_procedure_count = params.max_procedure_count;
           max_procedure_len = params.max_procedure_len;
         } else {
-          tone_antenna_config_selection = rsp.GetAci();
-          tx_power_delta = rsp.GetPwrDelta();
+          tone_antenna_config_selection = rsp->GetAci();
+          tx_power_delta = rsp->GetPwrDelta();
           // max_procedure_len, min_procedure_interval, max_procedure_count
           // should not be 0 here ideally but they are not available directly
           // from rsp in this path unless stored via LL_CS_REQ
         }
 
-        send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder::Create(
+        send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder(
                 ErrorCode::SUCCESS, connection.handle, config_id, bluetooth::hci::Enable::ENABLED,
-                tone_antenna_config_selection, tx_power_delta, rsp.GetSubeventLen(),
-                rsp.GetSubeventsPerEvent(), rsp.GetSubeventInterval(), rsp.GetEventInterval(),
+                tone_antenna_config_selection, tx_power_delta, rsp->GetSubeventLen(),
+                rsp->GetSubeventsPerEvent(), rsp->GetSubeventInterval(), rsp->GetEventInterval(),
                 min_procedure_interval, max_procedure_count, max_procedure_len));
       }
     }
@@ -4091,12 +4095,12 @@ void LeController::IncomingLlCsRsp(LeAclConnection& connection,
 
 void LeController::IncomingLlCsChannelMapInd(LeAclConnection& connection,
                                              model::packets::LinkLayerPacketView incoming) {
-  auto ind = model::packets::LlCsChannelMapIndView::Create(incoming);
-  ASSERT(ind.IsValid());
+  auto ind = model::packets::LlCsChannelMapIndView::Decode(incoming);
+  ASSERT(ind.has_value());
 
   for (auto& [_, config] : connection.cs_parameters.config_map) {
     if (config.enabled) {
-      config.channel_map = ind.GetChannelMap();
+      config.channel_map = ind->GetChannelMap();
     }
   }
 }
@@ -4107,10 +4111,10 @@ void LeController::IncomingLlCsInd(LeAclConnection& connection,
     return;
   }
 
-  auto ind = model::packets::LlCsIndView::Create(incoming);
-  ASSERT(ind.IsValid());
+  auto ind = model::packets::LlCsIndView::Decode(incoming);
+  ASSERT(ind.has_value());
 
-  uint8_t config_id = ind.GetConfigId();
+  uint8_t config_id = ind->GetConfigId();
   auto config_it = connection.cs_parameters.config_map.find(config_id);
   if (connection.role == bluetooth::hci::Role::PERIPHERAL) {
     INFO(id_, "CS procedure started (Config ID: {})", config_id);
@@ -4131,14 +4135,14 @@ void LeController::IncomingLlCsInd(LeAclConnection& connection,
           max_procedure_count = params.max_procedure_count;
           max_procedure_len = params.max_procedure_len;
         } else {
-          tone_antenna_config_selection = ind.GetAci();
-          tx_power_delta = ind.GetPwrDelta();
+          tone_antenna_config_selection = ind->GetAci();
+          tx_power_delta = ind->GetPwrDelta();
         }
 
-        send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder::Create(
+        send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder(
                 ErrorCode::SUCCESS, connection.handle, config_id, bluetooth::hci::Enable::ENABLED,
-                tone_antenna_config_selection, tx_power_delta, ind.GetSubeventLen(),
-                ind.GetSubeventsPerEvent(), ind.GetSubeventInterval(), ind.GetEventInterval(),
+                tone_antenna_config_selection, tx_power_delta, ind->GetSubeventLen(),
+                ind->GetSubeventsPerEvent(), ind->GetSubeventInterval(), ind->GetEventInterval(),
                 min_procedure_interval, max_procedure_count, max_procedure_len));
       }
     }
@@ -4156,29 +4160,29 @@ void LeController::IncomingLlCsInd(LeAclConnection& connection,
 
 void LeController::IncomingLlCsTerminateReq(LeAclConnection& connection,
                                             model::packets::LinkLayerPacketView incoming) {
-  auto terminate_req = model::packets::LlCsTerminateReqView::Create(incoming);
-  ASSERT(terminate_req.IsValid());
-  auto error_code = terminate_req.GetErrorCode();
-  auto config_it = connection.cs_parameters.config_map.find(terminate_req.GetConfigId());
+  auto terminate_req = model::packets::LlCsTerminateReqView::Decode(incoming);
+  ASSERT(terminate_req.has_value());
+  auto error_code = terminate_req->GetErrorCode();
+  auto config_it = connection.cs_parameters.config_map.find(terminate_req->GetConfigId());
 
   //  Additionally, the Link Layer receiving the LL_CS_TERMINATE_REQ PDU shall
   //  respond by sending an LL_REJECT_EXT_IND PDU with error code Command
   //  Disallowed (0x0C) if the Config_ID value received is not associated with the
   //  CS procedure repeat series associated with the received ProcCount value.
   if (config_it == connection.cs_parameters.config_map.end()) {
-    DEBUG(id_, "Config ID {} not found", terminate_req.GetConfigId());
+    DEBUG(id_, "Config ID {} not found", terminate_req->GetConfigId());
     error_code = static_cast<uint8_t>(ErrorCode::COMMAND_DISALLOWED);
   } else if (error_code == static_cast<uint8_t>(ErrorCode::SUCCESS)) {
     config_it->second.enabled = false;
   }
 
-  SendLeLinkLayerPacket(model::packets::LlCsTerminateRspBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LlCsTerminateRspBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
-          terminate_req.GetConfigId(), terminate_req.GetProcedureCount(), error_code));
+          terminate_req->GetConfigId(), terminate_req->GetProcedureCount(), error_code));
 
   if (IsLeEventUnmasked(SubeventCode::LE_CS_PROCEDURE_ENABLE_COMPLETE)) {
-    send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder::Create(
-            static_cast<ErrorCode>(error_code), connection.handle, terminate_req.GetConfigId(),
+    send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder(
+            static_cast<ErrorCode>(error_code), connection.handle, terminate_req->GetConfigId(),
             bluetooth::hci::Enable::DISABLED, 0 /* tone_antenna_config_selection */,
             0 /* selected_tx_power */, 0 /* subevent_len */, 0 /* subevents_per_event */,
             0 /* subevent_interval */, 0 /* event_interval */, 0 /*procedure_interval */,
@@ -4188,13 +4192,13 @@ void LeController::IncomingLlCsTerminateReq(LeAclConnection& connection,
 
 void LeController::IncomingLlCsTerminateRsp(LeAclConnection& connection,
                                             model::packets::LinkLayerPacketView incoming) {
-  auto terminate_rsp = model::packets::LlCsTerminateRspView::Create(incoming);
-  ASSERT(terminate_rsp.IsValid());
+  auto terminate_rsp = model::packets::LlCsTerminateRspView::Decode(incoming);
+  ASSERT(terminate_rsp.has_value());
 
   if (IsLeEventUnmasked(SubeventCode::LE_CS_PROCEDURE_ENABLE_COMPLETE)) {
-    send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder::Create(
-            static_cast<ErrorCode>(terminate_rsp.GetErrorCode()), connection.handle,
-            terminate_rsp.GetConfigId(), bluetooth::hci::Enable::DISABLED,
+    send_event_(bluetooth::hci::LeCsProcedureEnableCompleteBuilder(
+            static_cast<ErrorCode>(terminate_rsp->GetErrorCode()), connection.handle,
+            terminate_rsp->GetConfigId(), bluetooth::hci::Enable::DISABLED,
             0 /* tone_antenna_config_selection */, 0 /* selected_tx_power */, 0 /* subevent_len */,
             0 /* subevents_per_event */, 0 /* subevent_interval */, 0 /* event_interval */,
             0 /*procedure_interval */, 0 /*procedure_count*/, 0 /*max_procedure_len*/));
@@ -4373,7 +4377,7 @@ void LeController::SendLeCsSubeventResult(LeAclConnection& connection, LeCsConfi
 
   // Fill first packet (LE_CS_SUBEVENT_RESULT)
 
-  size_t result_size = results[result_index].GetSize();
+  size_t result_size = results[result_index].EncodedSize();
   for (; result_index < results.size(); ++result_index) {
     if (first_event_header_size + current_size + result_size > max_payload) {
       break;
@@ -4390,7 +4394,7 @@ void LeController::SendLeCsSubeventResult(LeAclConnection& connection, LeCsConfi
           more_results ? bluetooth::hci::CsProcedureDoneStatus::PARTIAL_RESULTS
                        : bluetooth::hci::CsProcedureDoneStatus::ALL_RESULTS_COMPLETE;
 
-  send_event_(bluetooth::hci::LeCsSubeventResultBuilder::Create(
+  send_event_(bluetooth::hci::LeCsSubeventResultBuilder(
           connection_handle, config.config_id, 0 /* start_acl_conn_event_counter */,
           connection.cs_parameters.procedure_count, 0xC000 /* frequency_compensation */,
           0x7f /* reference_power_level */, first_proc_status, first_status,
@@ -4406,7 +4410,7 @@ void LeController::SendLeCsSubeventResult(LeAclConnection& connection, LeCsConfi
     current_size = 0;
     current_batch.clear();
     for (; result_index < results.size(); ++result_index) {
-      size_t result_size = results[result_index].GetSize();
+      size_t result_size = results[result_index].EncodedSize();
       if (continue_event_header_size + current_size + result_size > max_payload) {
         break;
       }
@@ -4422,7 +4426,7 @@ void LeController::SendLeCsSubeventResult(LeAclConnection& connection, LeCsConfi
             more_results ? bluetooth::hci::CsProcedureDoneStatus::PARTIAL_RESULTS
                          : bluetooth::hci::CsProcedureDoneStatus::ALL_RESULTS_COMPLETE;
 
-    send_event_(bluetooth::hci::LeCsSubeventResultContinueBuilder::Create(
+    send_event_(bluetooth::hci::LeCsSubeventResultContinueBuilder(
             connection_handle, config.config_id, continue_proc_status, continue_status,
             bluetooth::hci::ProcedureAbortReason::NO_ABORT,
             bluetooth::hci::SubeventAbortReason::NO_ABORT, 1 /* num_antenna_paths */,
@@ -4518,7 +4522,7 @@ LeController::LeController(const Address& address, const ControllerProperties& p
                     auto controller = static_cast<LeController*>(user);
 
                     auto event_code = static_cast<EventCode>(data[0]);
-                    controller->send_event_(bluetooth::hci::EventBuilder::Create(
+                    controller->send_event_(bluetooth::hci::EventBuilder(
                             event_code, std::vector(data + 2, data + len)));
                   },
 
@@ -4539,7 +4543,7 @@ LeController::LeController(const Address& address, const ControllerProperties& p
                     Address source = connection.own_address.GetAddress();
                     Address destination = connection.address.GetAddress();
 
-                    controller->SendLeLinkLayerPacket(model::packets::LlcpBuilder::Create(
+                    controller->SendLeLinkLayerPacket(model::packets::LlcpBuilder(
                             source, destination, std::vector(data, data + len)));
                   },
 
@@ -4612,10 +4616,8 @@ LeController::LeController(const Address& address, const ControllerProperties& p
                               advertiser_address.GetAddressType());
                       sid = it->second.advertising_sid;
                     }
-                    controller->SendLeLinkLayerPacket(
-                            model::packets::LlBigTerminateIndBuilder::Create(
-                                    source, bluetooth::hci::Address::kEmpty, source_type, sid,
-                                    reason, 0));
+                    controller->SendLeLinkLayerPacket(model::packets::LlBigTerminateIndBuilder(
+                            source, bluetooth::hci::Address::kEmpty, source_type, sid, reason, 0));
                   }};
 
   ll_.reset(link_layer_create(controller_ops_));
@@ -4629,11 +4631,10 @@ void LeController::RegisterRangingEstimator(
 
 LeController::~LeController() {}
 
-void LeController::SendLeLinkLayerPacket(
-        std::unique_ptr<model::packets::LinkLayerPacketBuilder> packet, int8_t tx_power) {
-  std::shared_ptr<model::packets::LinkLayerPacketBuilder> shared_packet = std::move(packet);
-  ScheduleTask(kNoDelayMs, [this, shared_packet, tx_power]() {
-    send_to_remote_(shared_packet, Phy::Type::LOW_ENERGY, tx_power);
+void LeController::SendLeLinkLayerPacket(std::shared_ptr<std::vector<uint8_t>> packet,
+                                         int8_t tx_power) {
+  ScheduleTask(kNoDelayMs, [this, packet = std::move(packet), tx_power]() {
+    send_to_remote_(packet, Phy::Type::LOW_ENERGY, tx_power);
   });
 }
 
@@ -4643,14 +4644,13 @@ ErrorCode LeController::LeReadRemoteFeaturesPage0(uint16_t connection_handle) {
   }
 
   auto const& connection = connections_.GetLeAclConnection(connection_handle);
-  SendLeLinkLayerPacket(model::packets::LeReadRemoteFeaturesBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LeReadRemoteFeaturesBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress()));
 
   return ErrorCode::SUCCESS;
 }
 
 void LeController::IncomingPacket(model::packets::LinkLayerPacketView incoming, int8_t rssi) {
-  ASSERT(incoming.IsValid());
   auto destination_address = incoming.GetDestinationAddress();
   auto source_address = incoming.GetSourceAddress();
 
@@ -4686,7 +4686,7 @@ void LeController::IncomingPacket(model::packets::LinkLayerPacketView incoming, 
           connections_.GetLeAclConnectionHandle(destination_address, source_address);
   if (!connection_handle.has_value()) {
     DEBUG(id_, "[LL] {} | Dropping {} packet not addressed to me {}->{}", address_,
-          PacketTypeText(incoming.GetType()), source_address, destination_address);
+          PacketTypeToString(incoming.GetType()), source_address, destination_address);
     return;
   }
 
@@ -4799,18 +4799,18 @@ void LeController::IncomingPacket(model::packets::LinkLayerPacketView incoming, 
       break;
     default:
       WARNING(id_, "Dropping unhandled packet of type {}",
-              model::packets::PacketTypeText(incoming.GetType()));
+              model::packets::PacketTypeToString(incoming.GetType()));
   }
 }
 
 void LeController::IncomingLeAclPacket(LeAclConnection& connection,
                                        model::packets::LinkLayerPacketView incoming, int8_t rssi) {
-  auto acl = model::packets::AclView::Create(incoming);
-  ASSERT(acl.IsValid());
+  auto acl = model::packets::AclView::Decode(incoming);
+  ASSERT(acl.has_value());
 
-  auto acl_data = acl.GetData();
-  auto packet_boundary_flag = bluetooth::hci::PacketBoundaryFlag(acl.GetPacketBoundaryFlag());
-  auto broadcast_flag = bluetooth::hci::BroadcastFlag(acl.GetBroadcastFlag());
+  auto acl_data = acl->GetData();
+  auto packet_boundary_flag = bluetooth::hci::PacketBoundaryFlag(acl->GetPacketBoundaryFlag());
+  auto broadcast_flag = bluetooth::hci::BroadcastFlag(acl->GetBroadcastFlag());
 
   if (packet_boundary_flag ==
       bluetooth::hci::PacketBoundaryFlag::FIRST_NON_AUTOMATICALLY_FLUSHABLE) {
@@ -4823,21 +4823,20 @@ void LeController::IncomingLeAclPacket(LeAclConnection& connection,
   // Update the RSSI for the local ACL connection.
   connection.SetRssi(rssi);
 
-  send_acl_(bluetooth::hci::AclBuilder::Create(
-          connection.handle, packet_boundary_flag, broadcast_flag,
-          std::vector<uint8_t>(acl_data.begin(), acl_data.end())));
+  send_acl_(bluetooth::hci::AclBuilder(connection.handle, packet_boundary_flag, broadcast_flag,
+                                       std::vector<uint8_t>(acl_data.begin(), acl_data.end())));
 }
 
 void LeController::IncomingReadRemoteVersion(model::packets::LinkLayerPacketView incoming) {
-  SendLeLinkLayerPacket(model::packets::ReadRemoteVersionInformationResponseBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::ReadRemoteVersionInformationResponseBuilder(
           incoming.GetDestinationAddress(), incoming.GetSourceAddress(),
           static_cast<uint8_t>(properties_.lmp_version),
           static_cast<uint16_t>(properties_.lmp_subversion), properties_.company_identifier));
 }
 
 void LeController::IncomingReadRemoteVersionResponse(model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::ReadRemoteVersionInformationResponseView::Create(incoming);
-  ASSERT(view.IsValid());
+  auto view = model::packets::ReadRemoteVersionInformationResponseView::Decode(incoming);
+  ASSERT(view.has_value());
   Address source = incoming.GetSourceAddress();
   Address destination = incoming.GetDestinationAddress();
 
@@ -4849,17 +4848,17 @@ void LeController::IncomingReadRemoteVersionResponse(model::packets::LinkLayerPa
   }
 
   if (IsEventUnmasked(EventCode::READ_REMOTE_VERSION_INFORMATION_COMPLETE)) {
-    send_event_(bluetooth::hci::ReadRemoteVersionInformationCompleteBuilder::Create(
-            ErrorCode::SUCCESS, *handle, view.GetLmpVersion(), view.GetManufacturerName(),
-            view.GetLmpSubversion()));
+    send_event_(bluetooth::hci::ReadRemoteVersionInformationCompleteBuilder(
+            ErrorCode::SUCCESS, *handle, view->GetLmpVersion(), view->GetManufacturerName(),
+            view->GetLmpSubversion()));
   }
 }
 
 void LeController::IncomingLeDisconnectPacket(LeAclConnection& connection,
                                               model::packets::LinkLayerPacketView incoming) {
   INFO(id_, "Disconnect Packet");
-  auto disconnect = model::packets::DisconnectView::Create(incoming);
-  ASSERT(disconnect.IsValid());
+  auto disconnect = model::packets::DisconnectView::Decode(incoming);
+  ASSERT(disconnect.has_value());
 
   // /!\ The connection reference becomes invalid after it is removed from the
   //     connection handler.
@@ -4868,7 +4867,7 @@ void LeController::IncomingLeDisconnectPacket(LeAclConnection& connection,
                                      [this](TaskId task_id) { CancelScheduledTask(task_id); }),
              "GetHandle() returned invalid handle 0x{:x}", connection_handle);
 
-  uint8_t reason = disconnect.GetReason();
+  uint8_t reason = disconnect->GetReason();
   // Will optionally notify CIS disconnections.
   ASSERT(link_layer_remove_link(ll_.get(), connection_handle, reason));
   SendDisconnectionCompleteEvent(connection_handle, ErrorCode(reason));
@@ -5040,7 +5039,7 @@ void LeController::ScanIncomingLeLegacyAdvertisingPdu(
     response.direct_address_ = target_address.GetAddress();
     response.rssi_ = rssi;
 
-    send_event_(bluetooth::hci::LeDirectedAdvertisingReportBuilder::Create({response}));
+    send_event_(bluetooth::hci::LeDirectedAdvertisingReportBuilder({response}));
   }
 
   // Legacy scanning, un-directed advertising.
@@ -5068,7 +5067,7 @@ void LeController::ScanIncomingLeLegacyAdvertisingPdu(
         break;
     }
 
-    send_event_(bluetooth::hci::LeAdvertisingReportBuilder::Create({response}));
+    send_event_(bluetooth::hci::LeAdvertisingReportBuilder({response}));
   }
 
   // Extended scanning.
@@ -5101,7 +5100,7 @@ void LeController::ScanIncomingLeLegacyAdvertisingPdu(
     }
     response.advertising_data_ = advertising_data;
 
-    send_event_(bluetooth::hci::LeExtendedAdvertisingReportBuilder::Create({response}));
+    send_event_(bluetooth::hci::LeExtendedAdvertisingReportBuilder({response}));
   }
 
   // Did the user enable Active scanning ?
@@ -5188,7 +5187,7 @@ void LeController::ScanIncomingLeLegacyAdvertisingPdu(
     // The advertiser’s device address (AdvA field) in the scan request PDU
     // shall be the same as the advertiser’s device address (AdvA field)
     // received in the advertising PDU to which the scanner is responding.
-    SendLeLinkLayerPacket(model::packets::LeScanBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LeScanBuilder(
             scanning_address.GetAddress(), advertising_address.GetAddress(),
             static_cast<model::packets::AddressType>(scanning_address.GetAddressType()),
             static_cast<model::packets::AddressType>(advertising_address.GetAddressType())));
@@ -5331,7 +5330,7 @@ void LeController::ConnectIncomingLeLegacyAdvertisingPdu(
   // shall be the same as the advertiser’s device address (AdvA field)
   // received in the advertising event PDU to which the initiator is
   // responding.
-  SendLeLinkLayerPacket(model::packets::LeConnectBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LeConnectBuilder(
           initiating_address.GetAddress(), advertising_address.GetAddress(),
           static_cast<model::packets::AddressType>(initiating_address.GetAddressType()),
           static_cast<model::packets::AddressType>(advertising_address.GetAddressType()),
@@ -5343,11 +5342,17 @@ void LeController::ConnectIncomingLeLegacyAdvertisingPdu(
 
 void LeController::IncomingLeLegacyAdvertisingPdu(model::packets::LinkLayerPacketView incoming,
                                                   uint8_t rssi) {
-  auto pdu = model::packets::LeLegacyAdvertisingPduView::Create(incoming);
-  ASSERT(pdu.IsValid());
+  auto pdu = model::packets::LeLegacyAdvertisingPduView::Decode(incoming);
+  ASSERT(pdu.has_value());
 
-  ScanIncomingLeLegacyAdvertisingPdu(pdu, rssi);
-  ConnectIncomingLeLegacyAdvertisingPdu(pdu, rssi);
+  if (pdu->GetAdvertisingData().size() > kMaxLegacyAdvertisingDataLength) {
+    WARNING(id_, "Dropping legacy advertising PDU with {} bytes of advertising data",
+            pdu->GetAdvertisingData().size());
+    return;
+  }
+
+  ScanIncomingLeLegacyAdvertisingPdu(*pdu, rssi);
+  ConnectIncomingLeLegacyAdvertisingPdu(*pdu, rssi);
 }
 
 // Handle legacy advertising PDUs while in the Scanning state.
@@ -5380,7 +5385,7 @@ void LeController::ScanIncomingLeExtendedAdvertisingPdu(
     DEBUG(id_,
           "Extended adverising ignored because the scanner is not scanning on "
           "the primary phy type {}",
-          model::packets::PhyTypeText(primary_phy));
+          model::packets::PhyTypeToString(primary_phy));
     return;
   }
 
@@ -5396,7 +5401,7 @@ void LeController::ScanIncomingLeExtendedAdvertisingPdu(
     DEBUG(id_,
           "Extended adverising ignored because the scanner does not support "
           "the secondary phy type {}",
-          model::packets::PhyTypeText(secondary_phy));
+          model::packets::PhyTypeToString(secondary_phy));
     return;
   }
 
@@ -5410,9 +5415,9 @@ void LeController::ScanIncomingLeExtendedAdvertisingPdu(
 
   if (resolved_advertising_address != advertising_address) {
     DEBUG(id_, "Resolved the advertising address {} to {}", advertising_address,
-          bluetooth::hci::AddressTypeText(advertising_address.GetAddressType()),
+          bluetooth::hci::AddressTypeToString(advertising_address.GetAddressType()),
           resolved_advertising_address,
-          bluetooth::hci::AddressTypeText(resolved_advertising_address.GetAddressType()));
+          bluetooth::hci::AddressTypeToString(resolved_advertising_address.GetAddressType()));
   }
 
   // Vol 6, Part B § 4.3.3 Scanner filter policy
@@ -5520,7 +5525,7 @@ void LeController::ScanIncomingLeExtendedAdvertisingPdu(
       response.advertising_data_ = std::vector(advertising_data.begin() + offset,
                                                advertising_data.begin() + offset + fragment_size);
       offset += fragment_size;
-      send_event_(bluetooth::hci::LeExtendedAdvertisingReportBuilder::Create({response}));
+      send_event_(bluetooth::hci::LeExtendedAdvertisingReportBuilder({response}));
     } while (offset < advertising_data.size());
   }
 
@@ -5569,7 +5574,6 @@ void LeController::ScanIncomingLeExtendedAdvertisingPdu(
     // Generation procedure (see Section 1.3.2.2), or the address is provided
     // by the Host.
     AddressWithType scanning_address;
-    std::optional<AddressWithType> resolvable_scanning_address;
     switch (scanner_.own_address_type) {
       case bluetooth::hci::OwnAddressType::PUBLIC_DEVICE_ADDRESS:
         scanning_address = public_address;
@@ -5609,7 +5613,7 @@ void LeController::ScanIncomingLeExtendedAdvertisingPdu(
     // The advertiser’s device address (AdvA field) in the scan request PDU
     // shall be the same as the advertiser’s device address (AdvA field)
     // received in the advertising PDU to which the scanner is responding.
-    SendLeLinkLayerPacket(model::packets::LeScanBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LeScanBuilder(
             scanning_address.GetAddress(), advertising_address.GetAddress(),
             static_cast<model::packets::AddressType>(scanning_address.GetAddressType()),
             static_cast<model::packets::AddressType>(advertising_address.GetAddressType())));
@@ -5749,7 +5753,7 @@ void LeController::ConnectIncomingLeExtendedAdvertisingPdu(
   // shall be the same as the advertiser’s device address (AdvA field)
   // received in the advertising event PDU to which the initiator is
   // responding.
-  SendLeLinkLayerPacket(model::packets::LeConnectBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LeConnectBuilder(
           initiating_address.GetAddress(), advertising_address.GetAddress(),
           static_cast<model::packets::AddressType>(initiating_address.GetAddressType()),
           static_cast<model::packets::AddressType>(advertising_address.GetAddressType()),
@@ -5761,26 +5765,26 @@ void LeController::ConnectIncomingLeExtendedAdvertisingPdu(
 
 void LeController::IncomingLeExtendedAdvertisingPdu(model::packets::LinkLayerPacketView incoming,
                                                     uint8_t rssi) {
-  auto pdu = model::packets::LeExtendedAdvertisingPduView::Create(incoming);
-  ASSERT(pdu.IsValid());
+  auto pdu = model::packets::LeExtendedAdvertisingPduView::Decode(incoming);
+  ASSERT(pdu.has_value());
 
-  ScanIncomingLeExtendedAdvertisingPdu(pdu, rssi);
-  ConnectIncomingLeExtendedAdvertisingPdu(pdu, rssi);
+  ScanIncomingLeExtendedAdvertisingPdu(*pdu, rssi);
+  ConnectIncomingLeExtendedAdvertisingPdu(*pdu, rssi);
 }
 
 void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPacketView incoming,
                                                     uint8_t rssi) {
-  auto pdu = model::packets::LePeriodicAdvertisingPduView::Create(incoming);
-  ASSERT(pdu.IsValid());
+  auto pdu = model::packets::LePeriodicAdvertisingPduView::Decode(incoming);
+  ASSERT(pdu.has_value());
 
   if (!ExtendedAdvertising()) {
     DEBUG(id_, "Extended advertising ignored because the scanner is legacy");
     return;
   }
 
-  AddressWithType advertiser_address{pdu.GetSourceAddress(),
-                                     static_cast<AddressType>(pdu.GetAdvertisingAddressType())};
-  uint8_t advertising_sid = pdu.GetSid();
+  AddressWithType advertiser_address{pdu->GetSourceAddress(),
+                                     static_cast<AddressType>(pdu->GetAdvertisingAddressType())};
+  uint8_t advertising_sid = pdu->GetSid();
 
   // When a scanner receives an advertising packet that contains a resolvable
   // private address for the advertiser's device address (AdvA field) and
@@ -5825,7 +5829,7 @@ void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPac
     if (IsLeEventUnmasked(SubeventCode::LE_PERIODIC_ADVERTISING_REPORT_V1)) {
       // Each extended advertising report can only pass 229 bytes of
       // advertising data (255 - 8 = size of report fields).
-      std::vector<uint8_t> advertising_data = pdu.GetAdvertisingData();
+      std::vector<uint8_t> advertising_data = pdu->GetAdvertisingData();
       const size_t max_fragment_size = 247;
       size_t offset = 0;
       do {
@@ -5838,8 +5842,8 @@ void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPac
         std::vector<uint8_t> fragment_data(advertising_data.begin() + offset,
                                            advertising_data.begin() + offset + fragment_size);
         offset += fragment_size;
-        send_event_(bluetooth::hci::LePeriodicAdvertisingReportV1Builder::Create(
-                sync.sync_handle, pdu.GetTxPower(), rssi,
+        send_event_(bluetooth::hci::LePeriodicAdvertisingReportV1Builder(
+                sync.sync_handle, pdu->GetTxPower(), rssi,
                 bluetooth::hci::CteType::NO_CONSTANT_TONE_EXTENSION, data_status, fragment_data));
       } while (offset < advertising_data.size());
     }
@@ -5848,7 +5852,7 @@ void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPac
     sync.timeout = std::chrono::steady_clock::now() + sync.sync_timeout;
 
     // Send BIG Info report if BIG Info is present.
-    auto big_info = pdu.GetBigInfo();
+    auto big_info = pdu->GetBigInfo();
     if (big_info.num_bis_ > 0) {
       sync.big_info = big_info;
 
@@ -5856,7 +5860,7 @@ void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPac
       // event, the HCI_LE_BIGInfo_Advertising_Report event shall immediately
       // follow that event.
       if (IsLeEventUnmasked(SubeventCode::LE_BIG_INFO_ADVERTISING_REPORT)) {
-        send_event_(bluetooth::hci::LeBigInfoAdvertisingReportBuilder::Create(
+        send_event_(bluetooth::hci::LeBigInfoAdvertisingReportBuilder(
                 sync.sync_handle, big_info.num_bis_, big_info.nse_, big_info.iso_interval_,
                 big_info.bn_, big_info.pto_, big_info.irc_, big_info.max_pdu_,
                 big_info.sdu_interval_, big_info.max_sdu_,
@@ -5898,7 +5902,7 @@ void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPac
   // create the synchronized train and report to the Host.
   if (matches_synchronizing) {
     INFO(id_, "Established Sync with advertiser {}[{}] - SID 0x{:x}", advertiser_address,
-         bluetooth::hci::AdvertiserAddressTypeText(advertiser_address_type), advertising_sid);
+         bluetooth::hci::AdvertiserAddressTypeToString(advertiser_address_type), advertising_sid);
     // Use the first unused Sync_Handle.
     // Note: sync handles are allocated from a different number space
     // compared to connection handles.
@@ -5907,12 +5911,12 @@ void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPac
     }
 
     // Notify of the new Synchronized train.
-    uint16_t advertising_interval = pdu.GetAdvertisingInterval();
+    uint16_t advertising_interval = pdu->GetAdvertisingInterval();
     AddressType addr_type = resolved_advertiser_address.GetAddressType();
     Address addr = resolved_advertiser_address.GetAddress();
 
     if (IsLeEventUnmasked(SubeventCode::LE_PERIODIC_ADVERTISING_SYNC_ESTABLISHED_V1)) {
-      send_event_(bluetooth::hci::LePeriodicAdvertisingSyncEstablishedV1Builder::Create(
+      send_event_(bluetooth::hci::LePeriodicAdvertisingSyncEstablishedV1Builder(
               ErrorCode::SUCCESS, sync_handle, advertising_sid, addr_type, addr,
               bluetooth::hci::SecondaryPhyType::LE_1M, advertising_interval,
               bluetooth::hci::ClockAccuracy::PPM_500));
@@ -5928,7 +5932,7 @@ void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPac
                      .sync_handle = sync_handle,
                      .sync_timeout = synchronizing_->sync_timeout,
                      .timeout = std::chrono::steady_clock::now() + synchronizing_->sync_timeout,
-                     .advertising_interval = pdu.GetAdvertisingInterval(),
+                     .advertising_interval = pdu->GetAdvertisingInterval(),
                      .established_event_sent = true,
              }});
 
@@ -5943,15 +5947,15 @@ void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPac
 }
 
 void LeController::IncomingLlBigTerminateInd(model::packets::LinkLayerPacketView incoming) {
-  auto pdu = model::packets::LlBigTerminateIndView::Create(incoming);
-  if (!pdu.IsValid()) {
+  auto pdu = model::packets::LlBigTerminateIndView::Decode(incoming);
+  if (!pdu.has_value()) {
     return;
   }
   AddressWithType source_address{incoming.GetSourceAddress(),
-                                 static_cast<AddressType>(pdu.GetAdvertisingAddressType())};
-  uint8_t sid = pdu.GetSid();
-  uint8_t reason = pdu.GetReason();
-  uint16_t instant = pdu.GetInstant();
+                                 static_cast<AddressType>(pdu->GetAdvertisingAddressType())};
+  uint8_t sid = pdu->GetSid();
+  uint8_t reason = pdu->GetReason();
+  uint16_t instant = pdu->GetInstant();
 
   Address resolved_source =
           ResolvePrivateAddress(source_address).value_or(source_address).GetAddress();
@@ -5978,10 +5982,9 @@ void LeController::IncomingLlBigTerminateInd(model::packets::LinkLayerPacketView
 void LeController::IncomingLlcpPacket(model::packets::LinkLayerPacketView incoming) {
   Address source = incoming.GetSourceAddress();
   Address destination = incoming.GetDestinationAddress();
-  auto request = model::packets::LlcpView::Create(incoming);
-  ASSERT(request.IsValid());
-  auto payload = request.GetPayload();
-  auto packet = std::vector(payload.begin(), payload.end());
+  auto request = model::packets::LlcpView::Decode(incoming);
+  ASSERT(request.has_value());
+  auto packet = request->GetPayload().bytes();
   auto acl_connection_handle = connections_.GetLeAclConnectionHandle(destination, source);
 
   if (!acl_connection_handle.has_value()) {
@@ -5993,17 +5996,17 @@ void LeController::IncomingLlcpPacket(model::packets::LinkLayerPacketView incomi
 }
 
 void LeController::IncomingLeBroadcastIsochronousPdu(LinkLayerPacketView incoming) {
-  auto pdu = model::packets::LeBroadcastIsochronousPduView::Create(incoming);
-  ASSERT(pdu.IsValid());
-  auto data = pdu.GetData();
+  auto pdu = model::packets::LeBroadcastIsochronousPduView::Decode(incoming);
+  ASSERT(pdu.has_value());
+  auto data = pdu->GetData();
   auto packet = std::vector(data.begin(), data.end());
   // The BIG is identified by the advertising address and the advertising SID
   // of its periodic advertising train. The BIG_Handle is local to each
   // controller and cannot be used to match the PDU.
   AddressWithType source_address{incoming.GetSourceAddress(),
-                                 static_cast<AddressType>(pdu.GetAdvertisingAddressType())};
-  uint8_t advertising_sid = pdu.GetAdvertisingSid();
-  uint8_t bis_id = pdu.GetBisId();
+                                 static_cast<AddressType>(pdu->GetAdvertisingAddressType())};
+  uint8_t advertising_sid = pdu->GetAdvertisingSid();
+  uint8_t bis_id = pdu->GetBisId();
   uint16_t bis_connection_handle = 0;
   uint16_t iso_sdu_length = packet.size();
 
@@ -6031,8 +6034,8 @@ void LeController::IncomingLeBroadcastIsochronousPdu(LinkLayerPacketView incomin
     size_t fragment_size = std::min(kMaxPayloadSize, remaining_size);
     std::vector<uint8_t> fragment(packet.data() + offset, packet.data() + offset + fragment_size);
 
-    send_iso_(bluetooth::hci::IsoWithoutTimestampBuilder::Create(
-            bis_connection_handle, packet_boundary_flag, pdu.GetSequenceNumber(), iso_sdu_length,
+    send_iso_(bluetooth::hci::IsoWithoutTimestampBuilder(
+            bis_connection_handle, packet_boundary_flag, pdu->GetSequenceNumber(), iso_sdu_length,
             bluetooth::hci::IsoPacketStatusFlag::VALID, std::move(fragment)));
 
     remaining_size -= fragment_size;
@@ -6044,12 +6047,12 @@ void LeController::IncomingLeBroadcastIsochronousPdu(LinkLayerPacketView incomin
 }
 
 void LeController::IncomingLeConnectedIsochronousPdu(LinkLayerPacketView incoming) {
-  auto pdu = model::packets::LeConnectedIsochronousPduView::Create(incoming);
-  ASSERT(pdu.IsValid());
-  auto data = pdu.GetData();
+  auto pdu = model::packets::LeConnectedIsochronousPduView::Decode(incoming);
+  ASSERT(pdu.has_value());
+  auto data = pdu->GetData();
   auto packet = std::vector(data.begin(), data.end());
-  uint8_t cig_id = pdu.GetCigId();
-  uint8_t cis_id = pdu.GetCisId();
+  uint8_t cig_id = pdu->GetCigId();
+  uint8_t cis_id = pdu->GetCisId();
   uint16_t cis_connection_handle = 0;
   uint16_t iso_sdu_length = packet.size();
 
@@ -6071,8 +6074,8 @@ void LeController::IncomingLeConnectedIsochronousPdu(LinkLayerPacketView incomin
     size_t fragment_size = std::min(kMaxPayloadSize, remaining_size);
     std::vector<uint8_t> fragment(packet.data() + offset, packet.data() + offset + fragment_size);
 
-    send_iso_(bluetooth::hci::IsoWithoutTimestampBuilder::Create(
-            cis_connection_handle, packet_boundary_flag, pdu.GetSequenceNumber(), iso_sdu_length,
+    send_iso_(bluetooth::hci::IsoWithoutTimestampBuilder(
+            cis_connection_handle, packet_boundary_flag, pdu->GetSequenceNumber(), iso_sdu_length,
             bluetooth::hci::IsoPacketStatusFlag::VALID, std::move(fragment)));
 
     remaining_size -= fragment_size;
@@ -6086,8 +6089,8 @@ void LeController::IncomingLeConnectedIsochronousPdu(LinkLayerPacketView incomin
 // Link Layer LL_PERIODIC_SYNC_IND Control PDU (Vol 6, Part B § 2.4.2.30).
 void LeController::IncomingLlPeriodicSyncInd(LeAclConnection& connection,
                                              model::packets::LinkLayerPacketView incoming) {
-  auto pdu = model::packets::LlPeriodicSyncIndView::Create(incoming);
-  ASSERT(pdu.IsValid());
+  auto pdu = model::packets::LlPeriodicSyncIndView::Decode(incoming);
+  ASSERT(pdu.has_value());
 
   LePeriodicAdvertisingSyncTransferParameters periodic_advertising_sync_transfer_params =
           connection.periodic_advertising_sync_transfer_parameters;
@@ -6102,8 +6105,8 @@ void LeController::IncomingLlPeriodicSyncInd(LeAclConnection& connection,
   for (; synchronized_.count(sync_handle) != 0; sync_handle++) {
   }
 
-  AddressWithType advertiser_address{pdu.GetAdvertiserAddress(),
-                                     static_cast<AddressType>(pdu.GetAdvertiserAddressType())};
+  AddressWithType advertiser_address{pdu->GetAdvertiserAddress(),
+                                     static_cast<AddressType>(pdu->GetAdvertiserAddressType())};
   AddressWithType resolved_advertiser_address =
           ResolvePrivateAddress(advertiser_address).value_or(advertiser_address);
 
@@ -6112,19 +6115,19 @@ void LeController::IncomingLlPeriodicSyncInd(LeAclConnection& connection,
                   resolved_advertiser_address.GetAddressType());
 
   bluetooth::hci::SecondaryPhyType secondary_phy =
-          static_cast<bluetooth::hci::SecondaryPhyType>(pdu.GetPhy());
+          static_cast<bluetooth::hci::SecondaryPhyType>(pdu->GetPhy());
 
   if (IsLeEventUnmasked(SubeventCode::LE_PERIODIC_ADVERTISING_SYNC_TRANSFER_RECEIVED_V1)) {
     AddressType addr_type = static_cast<AddressType>(resolved_advertiser_address.GetAddressType());
-    send_event_(bluetooth::hci::LePeriodicAdvertisingSyncTransferReceivedV1Builder::Create(
-            ErrorCode::SUCCESS, connection.handle, pdu.GetServiceData(), sync_handle,
-            pdu.GetAdvertisingSid(), addr_type, resolved_advertiser_address.GetAddress(),
-            secondary_phy, pdu.GetAdvertisingInterval(), ClockAccuracy::PPM_500));
+    send_event_(bluetooth::hci::LePeriodicAdvertisingSyncTransferReceivedV1Builder(
+            ErrorCode::SUCCESS, connection.handle, pdu->GetServiceData(), sync_handle,
+            pdu->GetAdvertisingSid(), addr_type, resolved_advertiser_address.GetAddress(),
+            secondary_phy, pdu->GetAdvertisingInterval(), ClockAccuracy::PPM_500));
   }
 
   std::optional<model::packets::BigInfo> big_info;
-  if (pdu.GetHasBigInfo() != 0) {
-    big_info = pdu.GetBigInfo();
+  if (pdu->GetHasBigInfo() != 0) {
+    big_info = pdu->GetBigInfo();
   }
 
   synchronized_.insert(
@@ -6132,12 +6135,12 @@ void LeController::IncomingLlPeriodicSyncInd(LeAclConnection& connection,
            Synchronized{
                    .advertiser_address_type = advertiser_address_type,
                    .advertiser_address = resolved_advertiser_address.GetAddress(),
-                   .advertising_sid = pdu.GetAdvertisingSid(),
+                   .advertising_sid = pdu->GetAdvertisingSid(),
                    .sync_handle = sync_handle,
                    .sync_timeout = 10ms * periodic_advertising_sync_transfer_params.sync_timeout,
                    .timeout = std::chrono::steady_clock::now() +
                               10ms * periodic_advertising_sync_transfer_params.sync_timeout,
-                   .advertising_interval = pdu.GetAdvertisingInterval(),
+                   .advertising_interval = pdu->GetAdvertisingInterval(),
                    .secondary_phy = secondary_phy,
                    .big_info = big_info,
                    .established_event_sent = true,
@@ -6158,11 +6161,9 @@ void LeController::HandleAcl(bluetooth::hci::AclView acl) {
   if (connections_.HasLeAclHandle(connection_handle)) {
     // LE-ACL connection.
     auto& connection = connections_.GetLeAclConnection(connection_handle);
-    auto acl_payload = acl.GetPayload();
-    auto acl_packet = model::packets::AclBuilder::Create(
+    auto acl_packet = model::packets::AclBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
-            static_cast<uint8_t>(pb_flag), static_cast<uint8_t>(bc_flag),
-            std::vector(acl_payload.begin(), acl_payload.end()));
+            static_cast<uint8_t>(pb_flag), static_cast<uint8_t>(bc_flag), acl.GetPayload().bytes());
     SendLeLinkLayerPacket(std::move(acl_packet));
 
   } else {
@@ -6174,7 +6175,7 @@ void LeController::HandleAcl(bluetooth::hci::AclView acl) {
   // Send immediate acknowledgment for the ACL packet.
   // We don't really have a transmission queue in the controller.
   ScheduleTask(kNoDelayMs, [this, connection_handle]() {
-    send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder::Create(
+    send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder(
             {bluetooth::hci::CompletedPackets(connection_handle, 1)}));
   });
 }
@@ -6183,10 +6184,10 @@ void LeController::HandleIso(bluetooth::hci::IsoView iso) {
   uint16_t connection_handle = iso.GetConnectionHandle();
   auto pb_flag = iso.GetPbFlag();
   auto ts_flag = iso.GetTsFlag();
-  auto iso_data_load = iso.GetPayload();
+  auto iso_data_load = iso.GetPayload().bytes();
 
   ScheduleTask(kNoDelayMs, [this, connection_handle]() {
-    send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder::Create(
+    send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder(
             {bluetooth::hci::CompletedPackets(connection_handle, 1)}));
   });
 
@@ -6218,20 +6219,20 @@ void LeController::HandleIso(bluetooth::hci::IsoView iso) {
   uint16_t packet_sequence_number = 0;
   switch (ts_flag) {
     case bluetooth::hci::TimeStampFlag::PRESENT: {
-      auto iso_with_timestamp = bluetooth::hci::IsoWithTimestampView::Create(iso);
-      ASSERT(iso_with_timestamp.IsValid());
-      auto iso_payload = iso_with_timestamp.GetPayload();
+      auto iso_with_timestamp = bluetooth::hci::IsoWithTimestampView::Decode(iso);
+      ASSERT(iso_with_timestamp.has_value());
+      auto iso_payload = iso_with_timestamp->GetPayload().bytes();
       iso_sdu_.insert(iso_sdu_.end(), iso_payload.begin(), iso_payload.end());
-      packet_sequence_number = iso_with_timestamp.GetPacketSequenceNumber();
+      packet_sequence_number = iso_with_timestamp->GetPacketSequenceNumber();
       break;
     }
     default:
     case bluetooth::hci::TimeStampFlag::NOT_PRESENT: {
-      auto iso_without_timestamp = bluetooth::hci::IsoWithoutTimestampView::Create(iso);
-      ASSERT(iso_without_timestamp.IsValid());
-      auto iso_payload = iso_without_timestamp.GetPayload();
+      auto iso_without_timestamp = bluetooth::hci::IsoWithoutTimestampView::Decode(iso);
+      ASSERT(iso_without_timestamp.has_value());
+      auto iso_payload = iso_without_timestamp->GetPayload().bytes();
       iso_sdu_.insert(iso_sdu_.end(), iso_payload.begin(), iso_payload.end());
-      packet_sequence_number = iso_without_timestamp.GetPacketSequenceNumber();
+      packet_sequence_number = iso_without_timestamp->GetPacketSequenceNumber();
       break;
     }
   }
@@ -6265,7 +6266,7 @@ void LeController::HandleIso(bluetooth::hci::IsoView iso) {
       }
 
       auto const& connection = connections_.GetLeAclConnection(acl_connection_handle);
-      SendLeLinkLayerPacket(model::packets::LeConnectedIsochronousPduBuilder::Create(
+      SendLeLinkLayerPacket(model::packets::LeConnectedIsochronousPduBuilder(
               connection.own_address.GetAddress(), connection.address.GetAddress(), cig_id, cis_id,
               packet_sequence_number, std::move(iso_sdu_)));
     }
@@ -6300,7 +6301,7 @@ void LeController::HandleIso(bluetooth::hci::IsoView iso) {
 
       // The BIG is identified over the air by the advertising address and
       // the advertising SID of its periodic advertising train.
-      SendLeLinkLayerPacket(model::packets::LeBroadcastIsochronousPduBuilder::Create(
+      SendLeLinkLayerPacket(model::packets::LeBroadcastIsochronousPduBuilder(
               advertiser->second.advertising_address.GetAddress(), Address::kEmpty,
               static_cast<model::packets::AddressType>(
                       advertiser->second.advertising_address.GetAddressType()),
@@ -6351,13 +6352,13 @@ uint16_t LeController::HandleLeConnection(AddressWithType address, AddressWithTy
       local_resolved_address = Address::kEmpty;
     }
 
-    send_event_(bluetooth::hci::LeEnhancedConnectionCompleteV1Builder::Create(
+    send_event_(bluetooth::hci::LeEnhancedConnectionCompleteV1Builder(
             ErrorCode::SUCCESS, handle, role, peer_address_type, connection_address,
             local_resolved_address, peer_resolvable_private_address, connection_interval,
             connection_latency, supervision_timeout,
             static_cast<bluetooth::hci::ClockAccuracy>(0x00)));
   } else if (IsLeEventUnmasked(SubeventCode::LE_CONNECTION_COMPLETE)) {
-    send_event_(bluetooth::hci::LeConnectionCompleteBuilder::Create(
+    send_event_(bluetooth::hci::LeConnectionCompleteBuilder(
             ErrorCode::SUCCESS, handle, role, address.GetAddressType(), address.GetAddress(),
             connection_interval, connection_latency, supervision_timeout,
             static_cast<bluetooth::hci::ClockAccuracy>(0x00)));
@@ -6375,7 +6376,7 @@ uint16_t LeController::HandleLeConnection(AddressWithType address, AddressWithTy
       IsLeEventUnmasked(SubeventCode::LE_CHANNEL_SELECTION_ALGORITHM)) {
     // The selection channel algorithm probably will have no impact
     // on emulation.
-    send_event_(bluetooth::hci::LeChannelSelectionAlgorithmBuilder::Create(
+    send_event_(bluetooth::hci::LeChannelSelectionAlgorithmBuilder(
             handle, bluetooth::hci::ChannelSelectionAlgorithm::ALGORITHM_1));
   }
 
@@ -6438,7 +6439,7 @@ bool LeController::ProcessIncomingLegacyConnectRequest(
             "LE Connect request ignored by legacy advertiser because the "
             "initiating address {} does not match the target address {}[{}]",
             resolved_initiating_address, legacy_advertiser_.peer_address,
-            PeerAddressTypeText(legacy_advertiser_.peer_address_type));
+            PeerAddressTypeToString(legacy_advertiser_.peer_address_type));
       return false;
     }
   } else {
@@ -6473,7 +6474,7 @@ bool LeController::ProcessIncomingLegacyConnectRequest(
           advertising_address, bluetooth::hci::Role::PERIPHERAL, connect_ind.GetConnInterval(),
           connect_ind.GetConnPeripheralLatency(), connect_ind.GetConnSupervisionTimeout(), false);
 
-  SendLeLinkLayerPacket(model::packets::LeConnectCompleteBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LeConnectCompleteBuilder(
           advertising_address.GetAddress(), initiating_address.GetAddress(),
           static_cast<model::packets::AddressType>(initiating_address.GetAddressType()),
           static_cast<model::packets::AddressType>(advertising_address.GetAddressType()),
@@ -6538,7 +6539,7 @@ bool LeController::ProcessIncomingExtendedConnectRequest(
             "LE Connect request ignored by extended advertiser {} because the "
             "initiating address {} does not match the target address {}[{}]",
             advertiser.advertising_handle, resolved_initiating_address, advertiser.peer_address,
-            PeerAddressTypeText(advertiser.peer_address_type));
+            PeerAddressTypeToString(advertiser.peer_address_type));
       return false;
     }
   } else {
@@ -6575,7 +6576,7 @@ bool LeController::ProcessIncomingExtendedConnectRequest(
           advertising_address, bluetooth::hci::Role::PERIPHERAL, connect_ind.GetConnInterval(),
           connect_ind.GetConnPeripheralLatency(), connect_ind.GetConnSupervisionTimeout(), false);
 
-  SendLeLinkLayerPacket(model::packets::LeConnectCompleteBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LeConnectCompleteBuilder(
           advertising_address.GetAddress(), initiating_address.GetAddress(),
           static_cast<model::packets::AddressType>(initiating_address.GetAddressType()),
           static_cast<model::packets::AddressType>(advertising_address.GetAddressType()),
@@ -6589,7 +6590,7 @@ bool LeController::ProcessIncomingExtendedConnectRequest(
   // any other events in between these two events
 
   if (IsLeEventUnmasked(SubeventCode::LE_ADVERTISING_SET_TERMINATED)) {
-    send_event_(bluetooth::hci::LeAdvertisingSetTerminatedBuilder::Create(
+    send_event_(bluetooth::hci::LeAdvertisingSetTerminatedBuilder(
             ErrorCode::SUCCESS, advertiser.advertising_handle, connection_handle,
             advertiser.num_completed_extended_advertising_events));
   }
@@ -6598,30 +6599,30 @@ bool LeController::ProcessIncomingExtendedConnectRequest(
 }
 
 void LeController::IncomingLeConnectPacket(model::packets::LinkLayerPacketView incoming) {
-  model::packets::LeConnectView connect = model::packets::LeConnectView::Create(incoming);
-  ASSERT(connect.IsValid());
+  auto connect = model::packets::LeConnectView::Decode(incoming);
+  ASSERT(connect.has_value());
 
-  if (ProcessIncomingLegacyConnectRequest(connect)) {
+  if (ProcessIncomingLegacyConnectRequest(*connect)) {
     return;
   }
 
   for (auto& [_, advertiser] : extended_advertisers_) {
-    if (ProcessIncomingExtendedConnectRequest(advertiser, connect)) {
+    if (ProcessIncomingExtendedConnectRequest(advertiser, *connect)) {
       return;
     }
   }
 }
 
 void LeController::IncomingLeConnectCompletePacket(model::packets::LinkLayerPacketView incoming) {
-  auto complete = model::packets::LeConnectCompleteView::Create(incoming);
-  ASSERT(complete.IsValid());
+  auto complete = model::packets::LeConnectCompleteView::Decode(incoming);
+  ASSERT(complete.has_value());
 
   AddressWithType initiating_address{
           incoming.GetDestinationAddress(),
-          static_cast<bluetooth::hci::AddressType>(complete.GetInitiatingAddressType())};
+          static_cast<bluetooth::hci::AddressType>(complete->GetInitiatingAddressType())};
   AddressWithType advertising_address{
           incoming.GetSourceAddress(),
-          static_cast<bluetooth::hci::AddressType>(complete.GetAdvertisingAddressType())};
+          static_cast<bluetooth::hci::AddressType>(complete->GetAdvertisingAddressType())};
 
   if (initiator_.pending_connect_request != advertising_address &&
       initiator_.initiating_address != initiating_address.GetAddress()) {
@@ -6641,9 +6642,9 @@ void LeController::IncomingLeConnectCompletePacket(model::packets::LinkLayerPack
   HandleLeConnection(advertising_address, resolved_advertising_address,
                      AddressWithType(incoming.GetDestinationAddress(),
                                      static_cast<bluetooth::hci::AddressType>(
-                                             complete.GetInitiatingAddressType())),
-                     bluetooth::hci::Role::CENTRAL, complete.GetConnInterval(),
-                     complete.GetConnPeripheralLatency(), complete.GetConnSupervisionTimeout(),
+                                             complete->GetInitiatingAddressType())),
+                     bluetooth::hci::Role::CENTRAL, complete->GetConnInterval(),
+                     complete->GetConnPeripheralLatency(), complete->GetConnSupervisionTimeout(),
                      ExtendedAdvertising());
 
   initiator_.pending_connect_request = {};
@@ -6652,46 +6653,46 @@ void LeController::IncomingLeConnectCompletePacket(model::packets::LinkLayerPack
 
 void LeController::IncomingLeConnectionParameterRequest(
         LeAclConnection& connection, model::packets::LinkLayerPacketView incoming) {
-  auto request = model::packets::LeConnectionParameterRequestView::Create(incoming);
-  ASSERT(request.IsValid());
+  auto request = model::packets::LeConnectionParameterRequestView::Decode(incoming);
+  ASSERT(request.has_value());
 
   if (IsLeEventUnmasked(SubeventCode::LE_REMOTE_CONNECTION_PARAMETER_REQUEST)) {
-    send_event_(bluetooth::hci::LeRemoteConnectionParameterRequestBuilder::Create(
-            connection.handle, request.GetIntervalMin(), request.GetIntervalMax(),
-            request.GetLatency(), request.GetTimeout()));
+    send_event_(bluetooth::hci::LeRemoteConnectionParameterRequestBuilder(
+            connection.handle, request->GetIntervalMin(), request->GetIntervalMax(),
+            request->GetLatency(), request->GetTimeout()));
   } else {
     // If the request is being indicated to the Host and the event to the Host
     // is masked, then the Link Layer shall issue an LL_REJECT_EXT_IND PDU with
     // the ErrorCode set to Unsupported Remote Feature (0x1A).
-    SendLeLinkLayerPacket(model::packets::LeConnectionParameterUpdateBuilder::Create(
-            request.GetDestinationAddress(), request.GetSourceAddress(),
+    SendLeLinkLayerPacket(model::packets::LeConnectionParameterUpdateBuilder(
+            request->GetDestinationAddress(), request->GetSourceAddress(),
             static_cast<uint8_t>(ErrorCode::UNSUPPORTED_REMOTE_OR_LMP_FEATURE), 0, 0, 0));
   }
 }
 
 void LeController::IncomingLeConnectionParameterUpdate(
         LeAclConnection& connection, model::packets::LinkLayerPacketView incoming) {
-  auto update = model::packets::LeConnectionParameterUpdateView::Create(incoming);
-  ASSERT(update.IsValid());
-  ErrorCode status = static_cast<ErrorCode>(update.GetStatus());
+  auto update = model::packets::LeConnectionParameterUpdateView::Decode(incoming);
+  ASSERT(update.has_value());
+  ErrorCode status = static_cast<ErrorCode>(update->GetStatus());
 
   if (status == ErrorCode::SUCCESS) {
     // Update local connection parameters on success.
     // If this command completes successfully and the connection interval has changed, then the
     // subrating factor shall be set to 1 and the continuation number to 0.
     connection.parameters = LeAclConnectionParameters{
-            .conn_interval = update.GetInterval(),
+            .conn_interval = update->GetInterval(),
             .conn_subrate_factor = 1,
             .conn_continuation_number = 0,
-            .conn_peripheral_latency = update.GetLatency(),
-            .conn_supervision_timeout = update.GetTimeout(),
+            .conn_peripheral_latency = update->GetLatency(),
+            .conn_supervision_timeout = update->GetTimeout(),
     };
   }
 
   if (IsLeEventUnmasked(SubeventCode::LE_CONNECTION_UPDATE_COMPLETE)) {
-    send_event_(bluetooth::hci::LeConnectionUpdateCompleteBuilder::Create(
-            status, connection.handle, update.GetInterval(), update.GetLatency(),
-            update.GetTimeout()));
+    send_event_(bluetooth::hci::LeConnectionUpdateCompleteBuilder(
+            status, connection.handle, update->GetInterval(), update->GetLatency(),
+            update->GetTimeout()));
   }
 }
 
@@ -6699,14 +6700,14 @@ void LeController::IncomingLeEncryptConnection(LeAclConnection& connection,
                                                model::packets::LinkLayerPacketView incoming) {
   INFO(id_, "IncomingLeEncryptConnection");
 
-  auto le_encrypt = model::packets::LeEncryptConnectionView::Create(incoming);
-  ASSERT(le_encrypt.IsValid());
+  auto le_encrypt = model::packets::LeEncryptConnectionView::Decode(incoming);
+  ASSERT(le_encrypt.has_value());
 
-  connection.ltk = le_encrypt.GetLtk();
+  connection.ltk = le_encrypt->GetLtk();
 
   if (IsEventUnmasked(EventCode::LE_META_EVENT)) {
-    send_event_(bluetooth::hci::LeLongTermKeyRequestBuilder::Create(
-            connection.handle, le_encrypt.GetRand(), le_encrypt.GetEdiv()));
+    send_event_(bluetooth::hci::LeLongTermKeyRequestBuilder(
+            connection.handle, le_encrypt->GetRand(), le_encrypt->GetEdiv()));
   }
 }
 
@@ -6715,33 +6716,32 @@ void LeController::IncomingLeEncryptConnectionResponse(
   INFO(id_, "IncomingLeEncryptConnectionResponse");
 
   ErrorCode status = ErrorCode::SUCCESS;
-  auto response = model::packets::LeEncryptConnectionResponseView::Create(incoming);
-  ASSERT(response.IsValid());
+  auto response = model::packets::LeEncryptConnectionResponseView::Decode(incoming);
+  ASSERT(response.has_value());
 
   bool success = true;
-  if (response.GetStatus() != 0) {
-    status = static_cast<ErrorCode>(response.GetStatus());
+  if (response->GetStatus() != 0) {
+    status = static_cast<ErrorCode>(response->GetStatus());
     success = false;
-  } else if (connection.ltk.has_value() && response.GetLtk() != connection.ltk.value()) {
+  } else if (connection.ltk.has_value() && response->GetLtk() != connection.ltk.value()) {
     status = ErrorCode::AUTHENTICATION_FAILURE;
     success = false;
   }
 
   if (connection.IsEncrypted()) {
     if (IsEventUnmasked(EventCode::ENCRYPTION_KEY_REFRESH_COMPLETE)) {
-      send_event_(bluetooth::hci::EncryptionKeyRefreshCompleteBuilder::Create(status,
-                                                                              connection.handle));
+      send_event_(bluetooth::hci::EncryptionKeyRefreshCompleteBuilder(status, connection.handle));
     }
   } else if (success) {
     connection.Encrypt();
     if (IsEventUnmasked(EventCode::ENCRYPTION_CHANGE)) {
-      send_event_(bluetooth::hci::EncryptionChangeBuilder::Create(
-              status, connection.handle, bluetooth::hci::EncryptionEnabled::ON));
+      send_event_(bluetooth::hci::EncryptionChangeBuilder(status, connection.handle,
+                                                          bluetooth::hci::EncryptionEnabled::ON));
     }
   } else {
     if (IsEventUnmasked(EventCode::ENCRYPTION_CHANGE)) {
-      send_event_(bluetooth::hci::EncryptionChangeBuilder::Create(
-              status, connection.handle, bluetooth::hci::EncryptionEnabled::OFF));
+      send_event_(bluetooth::hci::EncryptionChangeBuilder(status, connection.handle,
+                                                          bluetooth::hci::EncryptionEnabled::OFF));
     }
   }
 }
@@ -6749,24 +6749,24 @@ void LeController::IncomingLeEncryptConnectionResponse(
 void LeController::IncomingLeReadRemoteFeatures(LeAclConnection& /*connection*/,
                                                 model::packets::LinkLayerPacketView incoming) {
   ErrorCode status = ErrorCode::SUCCESS;
-  SendLeLinkLayerPacket(model::packets::LeReadRemoteFeaturesResponseBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LeReadRemoteFeaturesResponseBuilder(
           incoming.GetDestinationAddress(), incoming.GetSourceAddress(), GetLeSupportedFeatures(),
           static_cast<uint8_t>(status)));
 }
 
 void LeController::IncomingLeReadRemoteFeaturesResponse(
         LeAclConnection& connection, model::packets::LinkLayerPacketView incoming) {
-  auto response = model::packets::LeReadRemoteFeaturesResponseView::Create(incoming);
-  ASSERT(response.IsValid());
-  ErrorCode status = static_cast<ErrorCode>(response.GetStatus());
+  auto response = model::packets::LeReadRemoteFeaturesResponseView::Decode(incoming);
+  ASSERT(response.has_value());
+  ErrorCode status = static_cast<ErrorCode>(response->GetStatus());
 
   if (status == ErrorCode::SUCCESS) {
-    connection.remote_supported_features = response.GetFeatures();
+    connection.remote_supported_features = response->GetFeatures();
   }
 
   if (IsEventUnmasked(EventCode::LE_META_EVENT)) {
-    send_event_(bluetooth::hci::LeReadRemoteFeaturesPage0CompleteBuilder::Create(
-            status, connection.handle, response.GetFeatures()));
+    send_event_(bluetooth::hci::LeReadRemoteFeaturesPage0CompleteBuilder(status, connection.handle,
+                                                                         response->GetFeatures()));
   }
 }
 
@@ -6822,7 +6822,7 @@ void LeController::ProcessIncomingLegacyScanRequest(AddressWithType scanning_add
   // the advertiser’s device address (AdvA field) in the SCAN_REQ PDU to
   // which it is responding.
   SendLeLinkLayerPacket(
-          model::packets::LeScanResponseBuilder::Create(
+          model::packets::LeScanResponseBuilder(
                   advertising_address.GetAddress(), scanning_address.GetAddress(),
                   static_cast<model::packets::AddressType>(advertising_address.GetAddressType()),
                   legacy_advertiser_.scan_response_data),
@@ -6893,7 +6893,7 @@ void LeController::ProcessIncomingExtendedScanRequest(ExtendedAdvertiser const& 
   // the advertiser’s device address (AdvA field) in the SCAN_REQ PDU to
   // which it is responding.
   SendLeLinkLayerPacket(
-          model::packets::LeScanResponseBuilder::Create(
+          model::packets::LeScanResponseBuilder(
                   advertising_address.GetAddress(), scanning_address.GetAddress(),
                   static_cast<model::packets::AddressType>(advertising_address.GetAddressType()),
                   advertiser.scan_response_data),
@@ -6901,15 +6901,16 @@ void LeController::ProcessIncomingExtendedScanRequest(ExtendedAdvertiser const& 
 }
 
 void LeController::IncomingLeScanPacket(model::packets::LinkLayerPacketView incoming) {
-  auto scan_request = model::packets::LeScanView::Create(incoming);
-  ASSERT(scan_request.IsValid());
+  auto scan_request = model::packets::LeScanView::Decode(incoming);
+  ASSERT(scan_request.has_value());
 
-  AddressWithType scanning_address{scan_request.GetSourceAddress(),
-                                   static_cast<AddressType>(scan_request.GetScanningAddressType())};
+  AddressWithType scanning_address{
+          scan_request->GetSourceAddress(),
+          static_cast<AddressType>(scan_request->GetScanningAddressType())};
 
   AddressWithType advertising_address{
-          scan_request.GetDestinationAddress(),
-          static_cast<AddressType>(scan_request.GetAdvertisingAddressType())};
+          scan_request->GetDestinationAddress(),
+          static_cast<AddressType>(scan_request->GetAdvertisingAddressType())};
 
   // Note: Vol 6, Part B § 6.2 Privacy in the Advertising State.
   //
@@ -6936,16 +6937,16 @@ void LeController::IncomingLeScanPacket(model::packets::LinkLayerPacketView inco
 
 void LeController::IncomingLeScanResponsePacket(model::packets::LinkLayerPacketView incoming,
                                                 uint8_t rssi) {
-  auto scan_response = model::packets::LeScanResponseView::Create(incoming);
-  ASSERT(scan_response.IsValid());
+  auto scan_response = model::packets::LeScanResponseView::Decode(incoming);
+  ASSERT(scan_response.has_value());
 
   if (!scanner_.IsEnabled()) {
     return;
   }
 
   AddressWithType advertising_address{
-          scan_response.GetSourceAddress(),
-          static_cast<AddressType>(scan_response.GetAdvertisingAddressType())};
+          scan_response->GetSourceAddress(),
+          static_cast<AddressType>(scan_response->GetAdvertisingAddressType())};
 
   // If the advertiser processes the scan request, the advertiser’s device
   // address (AdvA field) in the scan response PDU shall be the same as the
@@ -6982,15 +6983,22 @@ void LeController::IncomingLeScanResponsePacket(model::packets::LinkLayerPacketV
     }
   }
 
+  // The scan response data of legacy advertising PDUs cannot exceed
+  // 31 bytes; drop the report rather than generating an invalid event.
   if (LegacyAdvertising() && should_send_advertising_report &&
-      IsLeEventUnmasked(SubeventCode::LE_ADVERTISING_REPORT)) {
+      IsLeEventUnmasked(SubeventCode::LE_ADVERTISING_REPORT) &&
+      scan_response->GetScanResponseData().size() > kMaxLegacyAdvertisingDataLength) {
+    WARNING(id_, "Dropping legacy scan response with {} bytes of scan response data",
+            scan_response->GetScanResponseData().size());
+  } else if (LegacyAdvertising() && should_send_advertising_report &&
+             IsLeEventUnmasked(SubeventCode::LE_ADVERTISING_REPORT)) {
     bluetooth::hci::LeAdvertisingResponse response;
     response.event_type_ = bluetooth::hci::AdvertisingEventType::SCAN_RESPONSE;
     response.address_ = resolved_advertising_address.GetAddress();
     response.address_type_ = resolved_advertising_address.GetAddressType();
-    response.advertising_data_ = scan_response.GetScanResponseData();
+    response.advertising_data_ = scan_response->GetScanResponseData();
     response.rssi_ = rssi;
-    send_event_(bluetooth::hci::LeAdvertisingReportBuilder::Create({response}));
+    send_event_(bluetooth::hci::LeAdvertisingReportBuilder({response}));
   }
 
   if (ExtendedAdvertising() && should_send_advertising_report &&
@@ -7018,7 +7026,7 @@ void LeController::IncomingLeScanResponsePacket(model::packets::LinkLayerPacketV
     // RootCanal must fragment the report as necessary.
     const size_t max_fragment_size = 229;
     size_t offset = 0;
-    std::vector<uint8_t> advertising_data = scan_response.GetScanResponseData();
+    std::vector<uint8_t> advertising_data = scan_response->GetScanResponseData();
 
     do {
       size_t remaining_size = advertising_data.size() - offset;
@@ -7029,7 +7037,7 @@ void LeController::IncomingLeScanResponsePacket(model::packets::LinkLayerPacketV
       response.advertising_data_ = std::vector(advertising_data.begin() + offset,
                                                advertising_data.begin() + offset + fragment_size);
       offset += fragment_size;
-      send_event_(bluetooth::hci::LeExtendedAdvertisingReportBuilder::Create({response}));
+      send_event_(bluetooth::hci::LeExtendedAdvertisingReportBuilder({response}));
     } while (offset < advertising_data.size());
   }
 }
@@ -7056,7 +7064,7 @@ void LeController::LeScanning() {
     scanner_.pending_scan_requests.clear();
     scanner_.history.clear();
     if (IsLeEventUnmasked(SubeventCode::LE_SCAN_TIMEOUT)) {
-      send_event_(bluetooth::hci::LeScanTimeoutBuilder::Create());
+      send_event_(bluetooth::hci::LeScanTimeoutBuilder());
     }
   }
 
@@ -7101,7 +7109,7 @@ void LeController::LeSynchronization() {
       INFO(id_, "Periodic advertising sync with handle 0x{:x} lost", sync.sync_handle);
       removed_sync_handles.push_back(sync.sync_handle);
       if (IsLeEventUnmasked(SubeventCode::LE_PERIODIC_ADVERTISING_SYNC_LOST)) {
-        send_event_(bluetooth::hci::LePeriodicAdvertisingSyncLostBuilder::Create(sync.sync_handle));
+        send_event_(bluetooth::hci::LePeriodicAdvertisingSyncLostBuilder(sync.sync_handle));
       }
       // Note: Losing synchronization with the Periodic Advertising train does not
       // terminate synchronization with the BIG (Core Spec Vol 6, Part B, 4.4.6).
@@ -7125,24 +7133,15 @@ void LeController::Close() {
   DisconnectAll(ErrorCode::REMOTE_DEVICE_TERMINATED_CONNECTION_POWER_OFF);
 }
 
-void LeController::RegisterEventChannel(
-        const std::function<void(std::shared_ptr<bluetooth::hci::EventBuilder>)>& send_event) {
+void LeController::RegisterEventChannel(PacketSink<> const& send_event) {
   send_event_ = send_event;
 }
 
-void LeController::RegisterAclChannel(
-        const std::function<void(std::shared_ptr<bluetooth::hci::AclBuilder>)>& send_acl) {
-  send_acl_ = send_acl;
-}
+void LeController::RegisterAclChannel(PacketSink<> const& send_acl) { send_acl_ = send_acl; }
 
-void LeController::RegisterIsoChannel(
-        const std::function<void(std::shared_ptr<bluetooth::hci::IsoBuilder>)>& send_iso) {
-  send_iso_ = send_iso;
-}
+void LeController::RegisterIsoChannel(PacketSink<> const& send_iso) { send_iso_ = send_iso; }
 
-void LeController::RegisterRemoteChannel(
-        const std::function<void(std::shared_ptr<model::packets::LinkLayerPacketBuilder>, Phy::Type,
-                                 int8_t)>& send_to_remote) {
+void LeController::RegisterRemoteChannel(PacketSink<Phy::Type, int8_t> const& send_to_remote) {
   send_to_remote_ = send_to_remote;
 }
 
@@ -7154,8 +7153,7 @@ void LeController::ForwardToLl(bluetooth::hci::CommandView command) {
 void LeController::SendDisconnectionCompleteEvent(uint16_t handle, ErrorCode reason) {
   if (IsEventUnmasked(EventCode::DISCONNECTION_COMPLETE)) {
     ScheduleTask(kNoDelayMs, [this, handle, reason]() {
-      send_event_(bluetooth::hci::DisconnectionCompleteBuilder::Create(ErrorCode::SUCCESS, handle,
-                                                                       reason));
+      send_event_(bluetooth::hci::DisconnectionCompleteBuilder(ErrorCode::SUCCESS, handle, reason));
     });
   }
 }
@@ -7166,9 +7164,9 @@ ErrorCode LeController::Disconnect(uint16_t handle, ErrorCode host_reason,
     auto connection = connections_.GetLeAclConnection(handle);
     INFO(id_, "Disconnecting LE-ACL connection with {}", connection.address);
 
-    SendLeLinkLayerPacket(model::packets::DisconnectBuilder::Create(
-            connection.own_address.GetAddress(), connection.address.GetAddress(),
-            static_cast<uint8_t>(host_reason)));
+    SendLeLinkLayerPacket(model::packets::DisconnectBuilder(connection.own_address.GetAddress(),
+                                                            connection.address.GetAddress(),
+                                                            static_cast<uint8_t>(host_reason)));
 
     connections_.Disconnect(handle, [this](TaskId task_id) { CancelScheduledTask(task_id); });
     SendDisconnectionCompleteEvent(handle, controller_reason);
@@ -7182,7 +7180,7 @@ ErrorCode LeController::Disconnect(uint16_t handle, ErrorCode host_reason,
 ErrorCode LeController::ReadRemoteVersionInformation(uint16_t connection_handle) {
   if (connections_.HasLeAclHandle(connection_handle)) {
     auto const& connection = connections_.GetLeAclConnection(connection_handle);
-    SendLeLinkLayerPacket(model::packets::ReadRemoteVersionInformationBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::ReadRemoteVersionInformationBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress()));
     return ErrorCode::SUCCESS;
   }
@@ -7202,19 +7200,19 @@ ErrorCode LeController::LeConnectionUpdate(uint16_t handle, uint16_t interval_mi
   if (connection.role == bluetooth::hci::Role::CENTRAL) {
     // As Central, it is allowed to directly send
     // LL_CONNECTION_PARAM_UPDATE_IND to update the parameters.
-    SendLeLinkLayerPacket(LeConnectionParameterUpdateBuilder::Create(
+    SendLeLinkLayerPacket(LeConnectionParameterUpdateBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(),
             static_cast<uint8_t>(ErrorCode::SUCCESS), interval_max, latency, supervision_timeout));
 
     if (IsLeEventUnmasked(SubeventCode::LE_CONNECTION_UPDATE_COMPLETE)) {
       // TODO: should be delayed after the command status.
-      send_event_(bluetooth::hci::LeConnectionUpdateCompleteBuilder::Create(
+      send_event_(bluetooth::hci::LeConnectionUpdateCompleteBuilder(
               ErrorCode::SUCCESS, handle, interval_max, latency, supervision_timeout));
     }
   } else {
     // Send LL_CONNECTION_PARAM_REQ and wait for LL_CONNECTION_PARAM_RSP
     // in return.
-    SendLeLinkLayerPacket(LeConnectionParameterRequestBuilder::Create(
+    SendLeLinkLayerPacket(LeConnectionParameterRequestBuilder(
             connection.own_address.GetAddress(), connection.address.GetAddress(), interval_min,
             interval_max, latency, supervision_timeout));
   }
@@ -7256,13 +7254,13 @@ ErrorCode LeController::LeRemoteConnectionParameterRequestReply(
           .conn_supervision_timeout = supervision_timeout,
   };
 
-  SendLeLinkLayerPacket(LeConnectionParameterUpdateBuilder::Create(
+  SendLeLinkLayerPacket(LeConnectionParameterUpdateBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           static_cast<uint8_t>(ErrorCode::SUCCESS), interval_min, latency, supervision_timeout));
 
   if (IsLeEventUnmasked(SubeventCode::LE_CONNECTION_UPDATE_COMPLETE)) {
     // TODO: should be delayed after the command status.
-    send_event_(bluetooth::hci::LeConnectionUpdateCompleteBuilder::Create(
+    send_event_(bluetooth::hci::LeConnectionUpdateCompleteBuilder(
             ErrorCode::SUCCESS, connection.handle, interval_min, latency, supervision_timeout));
   }
 
@@ -7276,9 +7274,9 @@ ErrorCode LeController::LeRemoteConnectionParameterRequestNegativeReply(
   }
 
   auto const& connection = connections_.GetLeAclConnection(connection_handle);
-  SendLeLinkLayerPacket(LeConnectionParameterUpdateBuilder::Create(
-          connection.own_address.GetAddress(), connection.address.GetAddress(),
-          static_cast<uint8_t>(reason), 0, 0, 0));
+  SendLeLinkLayerPacket(LeConnectionParameterUpdateBuilder(connection.own_address.GetAddress(),
+                                                           connection.address.GetAddress(),
+                                                           static_cast<uint8_t>(reason), 0, 0, 0));
 
   return ErrorCode::SUCCESS;
 }
@@ -7301,7 +7299,7 @@ void LeController::HandleLeEnableEncryption(uint16_t handle, std::array<uint8_t,
 
   auto& connection = connections_.GetLeAclConnection(handle);
   connection.ltk = ltk;
-  SendLeLinkLayerPacket(model::packets::LeEncryptConnectionBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LeEncryptConnectionBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(), rand, ediv, ltk));
 }
 
@@ -7341,7 +7339,7 @@ ErrorCode LeController::LeLongTermKeyRequestReply(uint16_t handle,
 
   if (connection.IsEncrypted()) {
     if (IsEventUnmasked(EventCode::ENCRYPTION_KEY_REFRESH_COMPLETE)) {
-      send_event_(bluetooth::hci::EncryptionKeyRefreshCompleteBuilder::Create(status, handle));
+      send_event_(bluetooth::hci::EncryptionKeyRefreshCompleteBuilder(status, handle));
     }
   } else {
     uint8_t key_size = (status == ErrorCode::SUCCESS) ? 0x10 : 0;
@@ -7349,14 +7347,13 @@ ErrorCode LeController::LeLongTermKeyRequestReply(uint16_t handle,
       connection.Encrypt();
     }
     if (IsEventUnmasked(EventCode::ENCRYPTION_CHANGE_V2)) {
-      send_event_(bluetooth::hci::EncryptionChangeV2Builder::Create(status, handle,
-                                                                    encryption_enabled, key_size));
+      send_event_(bluetooth::hci::EncryptionChangeV2Builder(status, handle, encryption_enabled,
+                                                            key_size));
     } else if (IsEventUnmasked(EventCode::ENCRYPTION_CHANGE)) {
-      send_event_(
-              bluetooth::hci::EncryptionChangeBuilder::Create(status, handle, encryption_enabled));
+      send_event_(bluetooth::hci::EncryptionChangeBuilder(status, handle, encryption_enabled));
     }
   }
-  SendLeLinkLayerPacket(model::packets::LeEncryptConnectionResponseBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LeEncryptConnectionResponseBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           static_cast<uint8_t>(status), std::array<uint8_t, 8>(), uint16_t(), ltk));
 
@@ -7370,7 +7367,7 @@ ErrorCode LeController::LeLongTermKeyRequestNegativeReply(uint16_t handle) {
   }
 
   auto const& connection = connections_.GetLeAclConnection(handle);
-  SendLeLinkLayerPacket(model::packets::LeEncryptConnectionResponseBuilder::Create(
+  SendLeLinkLayerPacket(model::packets::LeEncryptConnectionResponseBuilder(
           connection.own_address.GetAddress(), connection.address.GetAddress(),
           static_cast<uint8_t>(ErrorCode::PIN_OR_KEY_MISSING), std::array<uint8_t, 8>(), uint16_t(),
           std::array<uint8_t, 16>()));
@@ -7380,9 +7377,9 @@ ErrorCode LeController::LeLongTermKeyRequestNegativeReply(uint16_t handle) {
 void LeController::DisconnectAll(ErrorCode reason) {
   for (auto connection_handle : connections_.GetLeAclHandles()) {
     auto const& connection = connections_.GetLeAclConnection(connection_handle);
-    SendLeLinkLayerPacket(model::packets::DisconnectBuilder::Create(
-            connection.own_address.GetAddress(), connection.address.GetAddress(),
-            static_cast<uint8_t>(reason)));
+    SendLeLinkLayerPacket(model::packets::DisconnectBuilder(connection.own_address.GetAddress(),
+                                                            connection.address.GetAddress(),
+                                                            static_cast<uint8_t>(reason)));
   }
 }
 
@@ -7445,8 +7442,8 @@ void LeController::CheckExpiringConnection(uint16_t handle) {
   }
 
   if (connection.IsNearExpiring()) {
-    SendLeLinkLayerPacket(model::packets::PingRequestBuilder::Create(
-            connection.own_address.GetAddress(), connection.address.GetAddress()));
+    SendLeLinkLayerPacket(model::packets::PingRequestBuilder(connection.own_address.GetAddress(),
+                                                             connection.address.GetAddress()));
     ScheduleTask(std::chrono::duration_cast<milliseconds>(connection.TimeUntilExpired()),
                  [this, handle] { CheckExpiringConnection(handle); });
     return;
@@ -7457,10 +7454,10 @@ void LeController::CheckExpiringConnection(uint16_t handle) {
 }
 
 void LeController::IncomingPingRequest(model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::PingRequestView::Create(incoming);
-  ASSERT(view.IsValid());
-  SendLeLinkLayerPacket(model::packets::PingResponseBuilder::Create(
-          incoming.GetDestinationAddress(), incoming.GetSourceAddress()));
+  auto view = model::packets::PingRequestView::Decode(incoming);
+  ASSERT(view.has_value());
+  SendLeLinkLayerPacket(model::packets::PingResponseBuilder(incoming.GetDestinationAddress(),
+                                                            incoming.GetSourceAddress()));
 }
 
 TaskId LeController::NextTaskId() {

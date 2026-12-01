@@ -49,17 +49,16 @@ Address::Address(std::initializer_list<uint8_t> l) {
   std::copy(l.begin(), std::min(l.begin() + kLength, l.end()), data());
 }
 
-bool Address::Parse(pdl::packet::slice& input, Address* output) {
+std::optional<Address> Address::Decode(pdl::packet::weak_slice& input) {
   if (input.size() < kLength) {
-    return false;
+    return std::nullopt;
   }
 
   std::array<uint8_t, kLength> address{
           input.read_le<uint8_t>(), input.read_le<uint8_t>(), input.read_le<uint8_t>(),
           input.read_le<uint8_t>(), input.read_le<uint8_t>(), input.read_le<uint8_t>(),
   };
-  *output = Address(address);
-  return true;
+  return Address(address);
 }
 
 std::string Address::ToString() const {

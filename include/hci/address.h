@@ -32,7 +32,7 @@
 
 namespace bluetooth::hci {
 
-class Address final : public pdl::packet::Builder {
+class Address final {
 public:
   static constexpr size_t kLength = 6;
 
@@ -63,12 +63,13 @@ public:
   uint8_t const* data() const { return address.data(); }
 
   // Packet parser interface.
-  static bool Parse(pdl::packet::slice& input, Address* output);
+  static std::optional<Address> Decode(pdl::packet::weak_slice& input);
 
   // Packet builder interface.
-  size_t GetSize() const override { return kLength; }
-  void Serialize(std::vector<uint8_t>& output) const override {
+  size_t EncodedSize() const { return kLength; }
+  bool Encode(std::vector<uint8_t>& output) const {
     output.insert(output.end(), address.begin(), address.end());
+    return true;
   }
 
   // Converts |string| to Address and places it in |to|. If |from| does

@@ -48,8 +48,8 @@ void Sniffer::ReceiveLinkLayerPacket(model::packets::LinkLayerPacketView packet,
     return;
   }
 
-  INFO("{} {} -> {} (Type {})", (match_source ? (match_dest ? "<->" : "<--") : "-->"), source, dest,
-       model::packets::PacketTypeText(packet_type));
+  INFO("{} {} -> {} (Type {})", match_source ? (match_dest ? "<->" : "<--") : "-->", source, dest,
+       model::packets::PacketTypeToString(packet_type));
 }
 
 }  // namespace rootcanal

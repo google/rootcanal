@@ -58,7 +58,7 @@ void LinkLayerSocketDevice::Tick() {
       offset_ += bytes_received;
       return;
     }
-    pdl::packet::slice size(size_bytes_);
+    pdl::packet::weak_slice size(size_bytes_->data(), size_bytes_->size());
     bytes_left_ = size.read_le<uint32_t>();
     received_ = std::make_shared<std::vector<uint8_t>>(bytes_left_);
     offset_ = 0;
@@ -97,7 +97,7 @@ void LinkLayerSocketDevice::ReceiveLinkLayerPacket(model::packets::LinkLayerPack
                                                    Phy::Type /*type*/, int8_t /*rssi*/) {
   std::vector<uint8_t> packet_bytes = packet.bytes().bytes();
   std::vector<uint8_t> size_bytes;
-  pdl::packet::Builder::write_le<uint32_t>(size_bytes, packet_bytes.size());
+  pdl::packet::write_le<uint32_t>(size_bytes, packet_bytes.size());
 
   if (socket_->Send(size_bytes.data(), size_bytes.size()) == kSizeBytes) {
     socket_->Send(packet_bytes.data(), packet_bytes.size());

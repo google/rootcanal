@@ -40,6 +40,7 @@
 #include "model/controller/sco_connection.h"
 #include "model/controller/vendor_commands/csr.h"
 #include "model/devices/device.h"
+#include "packet_sink.h"
 #include "packets/hci_packets.h"
 #include "packets/link_layer_packets.h"
 #include "phy.h"
@@ -57,12 +58,13 @@ constexpr uint8_t kTransmitPowerLevel = -20;
 constexpr bool kLeApcfTransportDiscoveryDataFilterSupported = false;
 constexpr bool kLeApcfAdTypeFilterSupported = true;
 
-#define CHECK_PACKET_VIEW(view)                                                                    \
-  do {                                                                                             \
-    if (!CheckPacketView(                                                                          \
-                view, fmt::format("{}:{} - {}() invalid packet", __FILE__, __LINE__, __func__))) { \
-      return;                                                                                      \
-    }                                                                                              \
+#define CHECK_PACKET_VIEW(view, parent)                                                      \
+  do {                                                                                       \
+    if (!CheckPacketView(                                                                    \
+                view, parent,                                                                \
+                fmt::format("{}:{} - {}() invalid packet", __FILE__, __LINE__, __func__))) { \
+      return;                                                                                \
+    }                                                                                        \
   } while (0)
 
 void DualModeController::SetProperties(ControllerProperties properties) {
@@ -103,7 +105,7 @@ void DualModeController::Close() {
 
 void DualModeController::SendCommandCompleteUnknownOpCodeEvent(
         bluetooth::hci::OpCode op_code) const {
-  send_event_(bluetooth::hci::CommandCompleteBuilder::Create(
+  send_event_(bluetooth::hci::CommandCompleteBuilder(
           kNumCommandPackets, op_code,
           std::vector<uint8_t>{static_cast<uint8_t>(ErrorCode::UNKNOWN_HCI_COMMAND)}));
 }
@@ -120,66 +122,67 @@ DualModeController::DualModeController(ControllerProperties properties)
                                std::vector<uint8_t> const&) { FATAL("{}", message); };
 
   bredr_controller_.RegisterRemoteChannel(
-          [this](std::shared_ptr<model::packets::LinkLayerPacketBuilder> packet, Phy::Type phy_type,
-                 int8_t tx_power) { this->SendLinkLayerPacket(packet, phy_type, tx_power); });
+          [this](std::shared_ptr<std::vector<uint8_t>> packet, Phy::Type phy_type,
+                 int8_t tx_power) { this->SendLinkLayerPacket(*packet, phy_type, tx_power); });
   le_controller_.RegisterRemoteChannel(
-          [this](std::shared_ptr<model::packets::LinkLayerPacketBuilder> packet, Phy::Type phy_type,
-                 int8_t tx_power) { this->SendLinkLayerPacket(packet, phy_type, tx_power); });
+          [this](std::shared_ptr<std::vector<uint8_t>> packet, Phy::Type phy_type,
+                 int8_t tx_power) { this->SendLinkLayerPacket(*packet, phy_type, tx_power); });
 }
 
 void DualModeController::ForwardToLm(CommandView command) {
-  DEBUG(id_, "<< [LM] {}", bluetooth::hci::OpCodeText(command.GetOpCode()));
+  DEBUG(id_, "<< [LM] {}", bluetooth::hci::OpCodeToString(command.GetOpCode()));
   bredr_controller_.ForwardToLm(command);
 }
 
 void DualModeController::ForwardToLl(CommandView command) {
-  DEBUG(id_, "<< [LL] {}", bluetooth::hci::OpCodeText(command.GetOpCode()));
+  DEBUG(id_, "<< [LL] {}", bluetooth::hci::OpCodeToString(command.GetOpCode()));
   le_controller_.ForwardToLl(command);
 }
 
 void DualModeController::HandleAcl(std::shared_ptr<std::vector<uint8_t>> packet) {
-  auto acl_packet = bluetooth::hci::AclView::Create(pdl::packet::slice(packet));
-  CHECK_PACKET_VIEW(acl_packet);
-  uint16_t connection_handle = acl_packet.GetHandle();
+  pdl::packet::slice bytes(packet);
+  auto acl_packet = bluetooth::hci::AclView::Decode(bytes);
+  CHECK_PACKET_VIEW(acl_packet, bytes);
+  uint16_t connection_handle = acl_packet->GetHandle();
 
   if (loopback_mode_ == LoopbackMode::ENABLE_LOCAL) {
-    std::vector<uint8_t> payload(acl_packet.GetPayload());
-    send_acl_(bluetooth::hci::AclBuilder::Create(
-            connection_handle, acl_packet.GetPacketBoundaryFlag(), acl_packet.GetBroadcastFlag(),
-            std::move(payload)));
+    std::vector<uint8_t> payload(acl_packet->GetPayload().bytes());
+    send_acl_(bluetooth::hci::AclBuilder(connection_handle, acl_packet->GetPacketBoundaryFlag(),
+                                         acl_packet->GetBroadcastFlag(), std::move(payload)));
 
     std::vector<bluetooth::hci::CompletedPackets> completed_packets;
     bluetooth::hci::CompletedPackets cp;
     cp.connection_handle_ = connection_handle;
     cp.host_num_of_completed_packets_ = 1;
     completed_packets.push_back(cp);
-    send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder::Create(completed_packets));
+    send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder(completed_packets));
     return;
   }
 
   if (IsAclConnectionHandle(connection_handle)) {
-    return bredr_controller_.HandleAcl(acl_packet);
+    return bredr_controller_.HandleAcl(*acl_packet);
   }
 
   if (IsLeAclConnectionHandle(connection_handle)) {
-    return le_controller_.HandleAcl(acl_packet);
+    return le_controller_.HandleAcl(*acl_packet);
   }
 
   // The packet connection handle is not the ranges of valid ACL connection handles.
   // Send HCI Number of Completed Packets now to return the credit.
-  send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder::Create(
+  send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder(
           {bluetooth::hci::CompletedPackets(connection_handle, 1)}));
 }
 
 void DualModeController::HandleSco(std::shared_ptr<std::vector<uint8_t>> packet) {
-  auto sco_packet = bluetooth::hci::ScoView::Create(pdl::packet::slice(packet));
-  CHECK_PACKET_VIEW(sco_packet);
+  pdl::packet::slice bytes(packet);
+  auto sco_packet = bluetooth::hci::ScoView::Decode(bytes);
+  CHECK_PACKET_VIEW(sco_packet, bytes);
 
   if (loopback_mode_ == LoopbackMode::ENABLE_LOCAL) {
-    uint16_t handle = sco_packet.GetHandle();
+    uint16_t handle = sco_packet->GetHandle();
 
-    send_sco_(bluetooth::hci::ScoBuilder::Create(handle, sco_packet.GetPacketStatusFlag(),
-                                                 sco_packet.GetData()));
+    send_sco_(bluetooth::hci::ScoBuilder(handle, sco_packet->GetPacketStatusFlag(),
+                                         sco_packet->GetData()));
 
     std::vector<bluetooth::hci::CompletedPackets> completed_packets;
     bluetooth::hci::CompletedPackets cp;
@@ -187,18 +190,19 @@ void DualModeController::HandleSco(std::shared_ptr<std::vector<uint8_t>> packet)
     cp.host_num_of_completed_packets_ = 1;
     completed_packets.push_back(cp);
     if (bredr_controller_.GetScoFlowControlEnable()) {
-      send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder::Create(completed_packets));
+      send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder(completed_packets));
     }
     return;
   }
 
-  bredr_controller_.SendScoToRemote(sco_packet);
+  bredr_controller_.SendScoToRemote(*sco_packet);
 }
 
 void DualModeController::HandleIso(std::shared_ptr<std::vector<uint8_t>> packet) {
-  auto iso = bluetooth::hci::IsoView::Create(pdl::packet::slice(packet));
-  CHECK_PACKET_VIEW(iso);
-  le_controller_.HandleIso(iso);
+  pdl::packet::slice bytes(packet);
+  auto iso = bluetooth::hci::IsoView::Decode(bytes);
+  CHECK_PACKET_VIEW(iso, bytes);
+  le_controller_.HandleIso(*iso);
 }
 
 std::optional<uint16_t> DualModeController::GetLeAclConnectionHandle(
@@ -207,10 +211,11 @@ std::optional<uint16_t> DualModeController::GetLeAclConnectionHandle(
 }
 
 void DualModeController::HandleCommand(std::shared_ptr<std::vector<uint8_t>> packet) {
-  auto command_packet = bluetooth::hci::CommandView::Create(pdl::packet::slice(packet));
-  CHECK_PACKET_VIEW(command_packet);
+  pdl::packet::slice bytes(packet);
+  auto command_packet = bluetooth::hci::CommandView::Decode(bytes);
+  CHECK_PACKET_VIEW(command_packet, bytes);
 
-  OpCode op_code = command_packet.GetOpCode();
+  OpCode op_code = command_packet->GetOpCode();
   const bool is_vendor_command = (static_cast<uint16_t>(op_code) >> 10) == 0x3f;
   const bool is_known_command = GetOpCodeToIndex().count(op_code) > 0;
   const bool is_implemented_command = GetHciCommandHandlers().count(op_code) > 0;
@@ -233,7 +238,7 @@ void DualModeController::HandleCommand(std::shared_ptr<std::vector<uint8_t>> pac
       op_code != OpCode::HOST_BUFFER_SIZE && op_code != OpCode::HOST_NUMBER_OF_COMPLETED_PACKETS &&
       op_code != OpCode::READ_BUFFER_SIZE && op_code != OpCode::READ_LOOPBACK_MODE &&
       op_code != OpCode::WRITE_LOOPBACK_MODE) {
-    send_event_(bluetooth::hci::LoopbackCommandBuilder::Create(
+    send_event_(bluetooth::hci::LoopbackCommandBuilder(
             std::vector<uint8_t>(packet->begin(), packet->end())));
   }
   // Quirk to reset the host stack when a command is received before the Hci
@@ -243,13 +248,13 @@ void DualModeController::HandleCommand(std::shared_ptr<std::vector<uint8_t>> pac
     WARNING(id_,
             "Received command {} before HCI Reset; sending the Hardware"
             " Error event",
-            OpCodeText(op_code));
-    send_event_(bluetooth::hci::HardwareErrorBuilder::Create(0x42));
+            OpCodeToString(op_code));
+    send_event_(bluetooth::hci::HardwareErrorBuilder(0x42));
   }
   // Command is both supported and implemented.
   // Invoke the registered handler.
   else if (is_supported_command && is_implemented_command) {
-    GetHciCommandHandlers().at(op_code)(this, command_packet);
+    GetHciCommandHandlers().at(op_code)(this, *command_packet);
   }
   // Command is supported but not implemented:
   // the command needs to be implemented to fix this.
@@ -260,7 +265,7 @@ void DualModeController::HandleCommand(std::shared_ptr<std::vector<uint8_t>> pac
           "in the command mask but no implementation was provided.\n"
           "This warning will be fixed by implementing the command in "
           "DualModeController",
-          OpCodeText(op_code));
+          OpCodeToString(op_code));
   }
   // The command is not supported.
   // Respond with the status code Unknown Command.
@@ -287,49 +292,33 @@ void DualModeController::RegisterRangingEstimator(
 
 void DualModeController::RegisterEventChannel(
         const std::function<void(std::shared_ptr<std::vector<uint8_t>>)>& send_event) {
-  send_event_ = [send_event](std::shared_ptr<bluetooth::hci::EventBuilder> event) {
-    auto bytes = std::make_shared<std::vector<uint8_t>>();
-    event->Serialize(*bytes);
-    send_event(bytes);
-  };
+  send_event_ = send_event;
   bredr_controller_.RegisterEventChannel(send_event_);
   le_controller_.RegisterEventChannel(send_event_);
 }
 
 void DualModeController::RegisterAclChannel(
         const std::function<void(std::shared_ptr<std::vector<uint8_t>>)>& send_acl) {
-  send_acl_ = [send_acl](std::shared_ptr<bluetooth::hci::AclBuilder> acl_data) {
-    auto bytes = std::make_shared<std::vector<uint8_t>>();
-    acl_data->Serialize(*bytes);
-    send_acl(bytes);
-  };
+  send_acl_ = send_acl;
   bredr_controller_.RegisterAclChannel(send_acl_);
   le_controller_.RegisterAclChannel(send_acl_);
 }
 
 void DualModeController::RegisterScoChannel(
         const std::function<void(std::shared_ptr<std::vector<uint8_t>>)>& send_sco) {
-  send_sco_ = [send_sco](std::shared_ptr<bluetooth::hci::ScoBuilder> sco_data) {
-    auto bytes = std::make_shared<std::vector<uint8_t>>();
-    sco_data->Serialize(*bytes);
-    send_sco(bytes);
-  };
+  send_sco_ = send_sco;
   bredr_controller_.RegisterScoChannel(send_sco_);
 }
 
 void DualModeController::RegisterIsoChannel(
         const std::function<void(std::shared_ptr<std::vector<uint8_t>>)>& send_iso) {
-  send_iso_ = [send_iso](std::shared_ptr<bluetooth::hci::IsoBuilder> iso_data) {
-    auto bytes = std::make_shared<std::vector<uint8_t>>();
-    iso_data->Serialize(*bytes);
-    send_iso(bytes);
-  };
+  send_iso_ = send_iso;
   le_controller_.RegisterIsoChannel(send_iso_);
 }
 
 void DualModeController::Reset(CommandView command) {
-  auto command_view = bluetooth::hci::ResetView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ResetView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Reset");
 
@@ -338,26 +327,26 @@ void DualModeController::Reset(CommandView command) {
   loopback_mode_ = LoopbackMode::NO_LOOPBACK;
   controller_reset_ = true;
 
-  send_event_(bluetooth::hci::ResetCompleteBuilder::Create(kNumCommandPackets, ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::ResetCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadBufferSize(CommandView command) {
-  auto command_view = bluetooth::hci::ReadBufferSizeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadBufferSizeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Buffer Size");
 
-  send_event_(bluetooth::hci::ReadBufferSizeCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadBufferSizeCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.acl_data_packet_length,
           properties_.sco_data_packet_length, properties_.total_num_acl_data_packets,
           properties_.total_num_sco_data_packets));
 }
 
 void DualModeController::ReadFailedContactCounter(CommandView command) {
-  auto command_view = bluetooth::hci::ReadFailedContactCounterView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadFailedContactCounterView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  uint16_t connection_handle = command_view->GetConnectionHandle();
   uint16_t failed_contact_counter = 0;
   ErrorCode status = bredr_controller_.HasAclConnection(connection_handle)
                              ? ErrorCode::SUCCESS
@@ -366,14 +355,14 @@ void DualModeController::ReadFailedContactCounter(CommandView command) {
   DEBUG(id_, "<< Read Failed Contact Counter");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
-  send_event_(bluetooth::hci::ReadFailedContactCounterCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadFailedContactCounterCompleteBuilder(
           kNumCommandPackets, status, connection_handle, failed_contact_counter));
 }
 
 void DualModeController::ResetFailedContactCounter(CommandView command) {
-  auto command_view = bluetooth::hci::ReadFailedContactCounterView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::ReadFailedContactCounterView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Reset Failed Contact Counter");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
@@ -382,15 +371,15 @@ void DualModeController::ResetFailedContactCounter(CommandView command) {
                              ? ErrorCode::SUCCESS
                              : ErrorCode::UNKNOWN_CONNECTION;
 
-  send_event_(bluetooth::hci::ResetFailedContactCounterCompleteBuilder::Create(
-          kNumCommandPackets, status, connection_handle));
+  send_event_(bluetooth::hci::ResetFailedContactCounterCompleteBuilder(kNumCommandPackets, status,
+                                                                       connection_handle));
 }
 
 void DualModeController::ReadRssi(CommandView command) {
-  auto command_view = bluetooth::hci::ReadRssiView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadRssiView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  uint16_t connection_handle = command_view->GetConnectionHandle();
   int8_t rssi = 0;
 
   DEBUG(id_, "<< Read RSSI");
@@ -401,37 +390,37 @@ void DualModeController::ReadRssi(CommandView command) {
                      : IsLeAclConnectionHandle(connection_handle)
                              ? le_controller_.ReadRssi(connection_handle, &rssi)
                              : ErrorCode::UNKNOWN_CONNECTION;
-  send_event_(bluetooth::hci::ReadRssiCompleteBuilder::Create(kNumCommandPackets, status,
-                                                              connection_handle, rssi));
+  send_event_(bluetooth::hci::ReadRssiCompleteBuilder(kNumCommandPackets, status, connection_handle,
+                                                      rssi));
 }
 
 void DualModeController::ReadEncryptionKeySize(CommandView command) {
-  auto command_view = bluetooth::hci::ReadEncryptionKeySizeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::ReadEncryptionKeySizeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Read Encryption Key Size");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   uint8_t key_size = 0;
   auto status = bredr_controller_.ReadEncryptionKeySize(connection_handle, &key_size);
-  send_event_(bluetooth::hci::ReadEncryptionKeySizeCompleteBuilder::Create(
-          kNumCommandPackets, status, connection_handle, key_size));
+  send_event_(bluetooth::hci::ReadEncryptionKeySizeCompleteBuilder(kNumCommandPackets, status,
+                                                                   connection_handle, key_size));
 }
 
 void DualModeController::HostBufferSize(CommandView command) {
-  auto command_view = bluetooth::hci::HostBufferSizeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::HostBufferSizeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Host Buffer Size");
 
-  send_event_(bluetooth::hci::HostBufferSizeCompleteBuilder::Create(kNumCommandPackets,
-                                                                    ErrorCode::SUCCESS));
+  send_event_(
+          bluetooth::hci::HostBufferSizeCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadLocalVersionInformation(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLocalVersionInformationView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadLocalVersionInformationView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Local Version Information");
 
@@ -442,15 +431,15 @@ void DualModeController::ReadLocalVersionInformation(CommandView command) {
   local_version_information.lmp_subversion_ = properties_.lmp_subversion;
   local_version_information.manufacturer_name_ = properties_.company_identifier;
 
-  send_event_(bluetooth::hci::ReadLocalVersionInformationCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadLocalVersionInformationCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, local_version_information));
 }
 
 void DualModeController::ReadRemoteVersionInformation(CommandView command) {
-  auto command_view = bluetooth::hci::ReadRemoteVersionInformationView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadRemoteVersionInformationView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Read Remote Version Information");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
@@ -461,294 +450,291 @@ void DualModeController::ReadRemoteVersionInformation(CommandView command) {
                         ? le_controller_.ReadRemoteVersionInformation(connection_handle)
                         : ErrorCode::UNKNOWN_CONNECTION;
 
-  send_event_(bluetooth::hci::ReadRemoteVersionInformationStatusBuilder::Create(
-          status, kNumCommandPackets));
+  send_event_(
+          bluetooth::hci::ReadRemoteVersionInformationStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::ReadBdAddr(CommandView command) {
-  auto command_view = bluetooth::hci::ReadBdAddrView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadBdAddrView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read BD_ADDR");
 
-  send_event_(bluetooth::hci::ReadBdAddrCompleteBuilder::Create(kNumCommandPackets,
-                                                                ErrorCode::SUCCESS, GetAddress()));
+  send_event_(bluetooth::hci::ReadBdAddrCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS,
+                                                        GetAddress()));
 }
 
 void DualModeController::ReadLocalSupportedCommands(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLocalSupportedCommandsView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadLocalSupportedCommandsView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Local Supported Commands");
 
-  send_event_(bluetooth::hci::ReadLocalSupportedCommandsCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadLocalSupportedCommandsCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.supported_commands));
 }
 
 void DualModeController::ReadLocalSupportedFeatures(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLocalSupportedFeaturesView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadLocalSupportedFeaturesView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Local Supported Features");
 
-  send_event_(bluetooth::hci::ReadLocalSupportedFeaturesCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadLocalSupportedFeaturesCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, bredr_controller_.GetLmpFeatures()));
 }
 
 void DualModeController::ReadLocalSupportedCodecsV1(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLocalSupportedCodecsV1View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadLocalSupportedCodecsV1View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Local Supported Codecs V1");
 
-  send_event_(bluetooth::hci::ReadLocalSupportedCodecsV1CompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadLocalSupportedCodecsV1CompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.supported_standard_codecs,
           properties_.supported_vendor_specific_codecs));
 }
 
 void DualModeController::ReadLocalExtendedFeatures(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLocalExtendedFeaturesView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint8_t page_number = command_view.GetPageNumber();
+  auto command_view = bluetooth::hci::ReadLocalExtendedFeaturesView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint8_t page_number = command_view->GetPageNumber();
 
   DEBUG(id_, "<< Read Local Extended Features");
   DEBUG(id_, "   page_number={}", page_number);
 
-  send_event_(bluetooth::hci::ReadLocalExtendedFeaturesCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadLocalExtendedFeaturesCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, page_number,
           bredr_controller_.GetMaxLmpFeaturesPageNumber(),
           bredr_controller_.GetLmpFeatures(page_number)));
 }
 
 void DualModeController::ReadRemoteExtendedFeatures(CommandView command) {
-  auto command_view = bluetooth::hci::ReadRemoteExtendedFeaturesView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
-  uint8_t page_number = command_view.GetPageNumber();
+  auto command_view = bluetooth::hci::ReadRemoteExtendedFeaturesView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
+  uint8_t page_number = command_view->GetPageNumber();
 
   DEBUG(id_, "<< Read Remote Extended Features");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
   DEBUG(id_, "   page_number={}", page_number);
 
   auto status = bredr_controller_.ReadRemoteExtendedFeatures(connection_handle, page_number);
-  send_event_(bluetooth::hci::ReadRemoteExtendedFeaturesStatusBuilder::Create(status,
-                                                                              kNumCommandPackets));
+  send_event_(bluetooth::hci::ReadRemoteExtendedFeaturesStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::SwitchRole(CommandView command) {
-  auto command_view = bluetooth::hci::SwitchRoleView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::SwitchRoleView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Switch Role");
-  DEBUG(id_, "   bd_addr={}", command_view.GetBdAddr());
-  DEBUG(id_, "   role={}", bluetooth::hci::RoleText(command_view.GetRole()));
+  DEBUG(id_, "   bd_addr={}", command_view->GetBdAddr());
+  DEBUG(id_, "   role={}", bluetooth::hci::RoleToString(command_view->GetRole()));
 
-  auto status = bredr_controller_.SwitchRole(command_view.GetBdAddr(), command_view.GetRole());
+  auto status = bredr_controller_.SwitchRole(command_view->GetBdAddr(), command_view->GetRole());
 
-  send_event_(bluetooth::hci::SwitchRoleStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::SwitchRoleStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::ReadRemoteSupportedFeatures(CommandView command) {
-  auto command_view = bluetooth::hci::ReadRemoteSupportedFeaturesView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  auto connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::ReadRemoteSupportedFeaturesView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  auto connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Read Remote Supported Features");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = bredr_controller_.ReadRemoteSupportedFeatures(connection_handle);
-  send_event_(bluetooth::hci::ReadRemoteSupportedFeaturesStatusBuilder::Create(status,
-                                                                               kNumCommandPackets));
+  send_event_(bluetooth::hci::ReadRemoteSupportedFeaturesStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::ReadClockOffset(CommandView command) {
-  auto command_view = bluetooth::hci::ReadClockOffsetView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::ReadClockOffsetView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Read Clock Offset");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = bredr_controller_.ReadClockOffset(connection_handle);
-  send_event_(bluetooth::hci::ReadClockOffsetStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::ReadClockOffsetStatusBuilder(status, kNumCommandPackets));
 }
 
 // Deprecated command, removed in v4.2.
 // Support is provided to satisfy PTS tester requirements.
 void DualModeController::AddScoConnection(CommandView command) {
-  auto command_view = bluetooth::hci::AddScoConnectionView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::AddScoConnectionView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Add SCO Connection");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
-  DEBUG(id_, "   packet_type=0x{:x}", command_view.GetPacketType());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
+  DEBUG(id_, "   packet_type=0x{:x}", command_view->GetPacketType());
 
-  auto status = bredr_controller_.AddScoConnection(command_view.GetConnectionHandle(),
-                                                   command_view.GetPacketType());
+  auto status = bredr_controller_.AddScoConnection(command_view->GetConnectionHandle(),
+                                                   command_view->GetPacketType());
 
-  send_event_(bluetooth::hci::AddScoConnectionStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::AddScoConnectionStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::SetupSynchronousConnection(CommandView command) {
-  auto command_view = bluetooth::hci::SetupSynchronousConnectionView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::SetupSynchronousConnectionView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Setup Synchronous Connection");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
-  DEBUG(id_, "   packet_type=0x{:x}", command_view.GetPacketType());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
+  DEBUG(id_, "   packet_type=0x{:x}", command_view->GetPacketType());
 
   auto status = bredr_controller_.SetupSynchronousConnection(
-          command_view.GetConnectionHandle(), command_view.GetTransmitBandwidth(),
-          command_view.GetReceiveBandwidth(), command_view.GetMaxLatency(),
-          command_view.GetVoiceSetting(),
-          static_cast<uint8_t>(command_view.GetRetransmissionEffort()),
-          command_view.GetPacketType(), ScoDatapath::NORMAL);
+          command_view->GetConnectionHandle(), command_view->GetTransmitBandwidth(),
+          command_view->GetReceiveBandwidth(), command_view->GetMaxLatency(),
+          command_view->GetVoiceSetting(),
+          static_cast<uint8_t>(command_view->GetRetransmissionEffort()),
+          command_view->GetPacketType(), ScoDatapath::NORMAL);
 
-  send_event_(bluetooth::hci::SetupSynchronousConnectionStatusBuilder::Create(status,
-                                                                              kNumCommandPackets));
+  send_event_(bluetooth::hci::SetupSynchronousConnectionStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::AcceptSynchronousConnection(CommandView command) {
-  auto command_view = bluetooth::hci::AcceptSynchronousConnectionView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::AcceptSynchronousConnectionView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Accept Synchronous Connection");
-  DEBUG(id_, "   bd_addr={}", command_view.GetBdAddr());
-  DEBUG(id_, "   packet_type=0x{:x}", command_view.GetPacketType());
+  DEBUG(id_, "   bd_addr={}", command_view->GetBdAddr());
+  DEBUG(id_, "   packet_type=0x{:x}", command_view->GetPacketType());
 
   auto status = bredr_controller_.AcceptSynchronousConnection(
-          command_view.GetBdAddr(), command_view.GetTransmitBandwidth(),
-          command_view.GetReceiveBandwidth(), command_view.GetMaxLatency(),
-          command_view.GetVoiceSetting(),
-          static_cast<uint8_t>(command_view.GetRetransmissionEffort()),
-          command_view.GetPacketType());
+          command_view->GetBdAddr(), command_view->GetTransmitBandwidth(),
+          command_view->GetReceiveBandwidth(), command_view->GetMaxLatency(),
+          command_view->GetVoiceSetting(),
+          static_cast<uint8_t>(command_view->GetRetransmissionEffort()),
+          command_view->GetPacketType());
 
-  send_event_(bluetooth::hci::AcceptSynchronousConnectionStatusBuilder::Create(status,
-                                                                               kNumCommandPackets));
+  send_event_(bluetooth::hci::AcceptSynchronousConnectionStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::EnhancedSetupSynchronousConnection(CommandView command) {
-  auto command_view = bluetooth::hci::EnhancedSetupSynchronousConnectionView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::EnhancedSetupSynchronousConnectionView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Enhanced Setup Synchronous Connection");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
-  DEBUG(id_, "   packet_type=0x{:x}", command_view.GetPacketType());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
+  DEBUG(id_, "   packet_type=0x{:x}", command_view->GetPacketType());
 
   auto status = bredr_controller_.EnhancedSetupSynchronousConnection(
-          command_view.GetConnectionHandle(), command_view.GetTransmitBandwidth(),
-          command_view.GetReceiveBandwidth(), command_view.GetTransmitCodingFormat(),
-          command_view.GetReceiveCodingFormat(), command_view.GetTransmitCodecFrameSize(),
-          command_view.GetReceiveCodecFrameSize(), command_view.GetInputBandwidth(),
-          command_view.GetOutputBandwidth(), command_view.GetInputCodingFormat(),
-          command_view.GetOutputCodingFormat(), command_view.GetInputCodedDataSize(),
-          command_view.GetOutputCodedDataSize(), command_view.GetInputPcmDataFormat(),
-          command_view.GetOutputPcmDataFormat(), command_view.GetInputPcmSamplePayloadMsbPosition(),
-          command_view.GetOutputPcmSamplePayloadMsbPosition(), command_view.GetInputDataPath(),
-          command_view.GetOutputDataPath(), command_view.GetInputTransportUnitSize(),
-          command_view.GetOutputTransportUnitSize(), command_view.GetMaxLatency(),
-          command_view.GetPacketType(), command_view.GetRetransmissionEffort());
-  send_event_(bluetooth::hci::EnhancedSetupSynchronousConnectionStatusBuilder::Create(
-          status, kNumCommandPackets));
+          command_view->GetConnectionHandle(), command_view->GetTransmitBandwidth(),
+          command_view->GetReceiveBandwidth(), command_view->GetTransmitCodingFormat(),
+          command_view->GetReceiveCodingFormat(), command_view->GetTransmitCodecFrameSize(),
+          command_view->GetReceiveCodecFrameSize(), command_view->GetInputBandwidth(),
+          command_view->GetOutputBandwidth(), command_view->GetInputCodingFormat(),
+          command_view->GetOutputCodingFormat(), command_view->GetInputCodedDataSize(),
+          command_view->GetOutputCodedDataSize(), command_view->GetInputPcmDataFormat(),
+          command_view->GetOutputPcmDataFormat(),
+          command_view->GetInputPcmSamplePayloadMsbPosition(),
+          command_view->GetOutputPcmSamplePayloadMsbPosition(), command_view->GetInputDataPath(),
+          command_view->GetOutputDataPath(), command_view->GetInputTransportUnitSize(),
+          command_view->GetOutputTransportUnitSize(), command_view->GetMaxLatency(),
+          command_view->GetPacketType(), command_view->GetRetransmissionEffort());
+  send_event_(bluetooth::hci::EnhancedSetupSynchronousConnectionStatusBuilder(status,
+                                                                              kNumCommandPackets));
 }
 
 void DualModeController::EnhancedAcceptSynchronousConnection(CommandView command) {
-  auto command_view = bluetooth::hci::EnhancedAcceptSynchronousConnectionView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::EnhancedAcceptSynchronousConnectionView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Enhanced Accept Synchronous Connection");
-  DEBUG(id_, "   bd_addr={}", command_view.GetBdAddr());
-  DEBUG(id_, "   packet_type=0x{:x}", command_view.GetPacketType());
+  DEBUG(id_, "   bd_addr={}", command_view->GetBdAddr());
+  DEBUG(id_, "   packet_type=0x{:x}", command_view->GetPacketType());
 
   auto status = bredr_controller_.EnhancedAcceptSynchronousConnection(
-          command_view.GetBdAddr(), command_view.GetTransmitBandwidth(),
-          command_view.GetReceiveBandwidth(), command_view.GetTransmitCodingFormat(),
-          command_view.GetReceiveCodingFormat(), command_view.GetTransmitCodecFrameSize(),
-          command_view.GetReceiveCodecFrameSize(), command_view.GetInputBandwidth(),
-          command_view.GetOutputBandwidth(), command_view.GetInputCodingFormat(),
-          command_view.GetOutputCodingFormat(), command_view.GetInputCodedDataSize(),
-          command_view.GetOutputCodedDataSize(), command_view.GetInputPcmDataFormat(),
-          command_view.GetOutputPcmDataFormat(), command_view.GetInputPcmSamplePayloadMsbPosition(),
-          command_view.GetOutputPcmSamplePayloadMsbPosition(), command_view.GetInputDataPath(),
-          command_view.GetOutputDataPath(), command_view.GetInputTransportUnitSize(),
-          command_view.GetOutputTransportUnitSize(), command_view.GetMaxLatency(),
-          command_view.GetPacketType(), command_view.GetRetransmissionEffort());
-  send_event_(bluetooth::hci::EnhancedAcceptSynchronousConnectionStatusBuilder::Create(
-          status, kNumCommandPackets));
-}
-
-void DualModeController::RejectSynchronousConnection(CommandView command) {
-  auto command_view = bluetooth::hci::RejectSynchronousConnectionView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-
-  DEBUG(id_, "<< Reject Synchronous Connection");
-  DEBUG(id_, "   bd_addr={}", command_view.GetBdAddr());
-  DEBUG(id_, "   reason={}", bluetooth::hci::RejectConnectionReasonText(command_view.GetReason()));
-
-  auto status = bredr_controller_.RejectSynchronousConnection(command_view.GetBdAddr(),
-                                                              (uint16_t)command_view.GetReason());
-
-  send_event_(bluetooth::hci::RejectSynchronousConnectionStatusBuilder::Create(status,
+          command_view->GetBdAddr(), command_view->GetTransmitBandwidth(),
+          command_view->GetReceiveBandwidth(), command_view->GetTransmitCodingFormat(),
+          command_view->GetReceiveCodingFormat(), command_view->GetTransmitCodecFrameSize(),
+          command_view->GetReceiveCodecFrameSize(), command_view->GetInputBandwidth(),
+          command_view->GetOutputBandwidth(), command_view->GetInputCodingFormat(),
+          command_view->GetOutputCodingFormat(), command_view->GetInputCodedDataSize(),
+          command_view->GetOutputCodedDataSize(), command_view->GetInputPcmDataFormat(),
+          command_view->GetOutputPcmDataFormat(),
+          command_view->GetInputPcmSamplePayloadMsbPosition(),
+          command_view->GetOutputPcmSamplePayloadMsbPosition(), command_view->GetInputDataPath(),
+          command_view->GetOutputDataPath(), command_view->GetInputTransportUnitSize(),
+          command_view->GetOutputTransportUnitSize(), command_view->GetMaxLatency(),
+          command_view->GetPacketType(), command_view->GetRetransmissionEffort());
+  send_event_(bluetooth::hci::EnhancedAcceptSynchronousConnectionStatusBuilder(status,
                                                                                kNumCommandPackets));
 }
 
+void DualModeController::RejectSynchronousConnection(CommandView command) {
+  auto command_view = bluetooth::hci::RejectSynchronousConnectionView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+
+  DEBUG(id_, "<< Reject Synchronous Connection");
+  DEBUG(id_, "   bd_addr={}", command_view->GetBdAddr());
+  DEBUG(id_, "   reason={}",
+        bluetooth::hci::RejectConnectionReasonToString(command_view->GetReason()));
+
+  auto status = bredr_controller_.RejectSynchronousConnection(command_view->GetBdAddr(),
+                                                              (uint16_t)command_view->GetReason());
+
+  send_event_(bluetooth::hci::RejectSynchronousConnectionStatusBuilder(status, kNumCommandPackets));
+}
+
 void DualModeController::ReadInquiryResponseTransmitPowerLevel(CommandView command) {
-  auto command_view = bluetooth::hci::ReadInquiryResponseTransmitPowerLevelView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadInquiryResponseTransmitPowerLevelView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Inquiry Response Transmit Power Level");
 
   uint8_t tx_power = 20;  // maximum
-  send_event_(bluetooth::hci::ReadInquiryResponseTransmitPowerLevelCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadInquiryResponseTransmitPowerLevelCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, tx_power));
 }
 
 void DualModeController::EnhancedFlush(CommandView command) {
-  auto command_view = bluetooth::hci::EnhancedFlushView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::EnhancedFlushView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Enhanced Flush");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
-  auto handle = command_view.GetConnectionHandle();
-  send_event_(bluetooth::hci::EnhancedFlushStatusBuilder::Create(ErrorCode::SUCCESS,
-                                                                 kNumCommandPackets));
+  auto handle = command_view->GetConnectionHandle();
+  send_event_(bluetooth::hci::EnhancedFlushStatusBuilder(ErrorCode::SUCCESS, kNumCommandPackets));
 
   // TODO: When adding a queue of ACL packets.
   // Send the Enhanced Flush Complete event after discarding
   // all L2CAP packets identified by the Packet Type.
   if (bredr_controller_.IsEventUnmasked(bluetooth::hci::EventCode::ENHANCED_FLUSH_COMPLETE)) {
-    send_event_(bluetooth::hci::EnhancedFlushCompleteBuilder::Create(handle));
+    send_event_(bluetooth::hci::EnhancedFlushCompleteBuilder(handle));
   }
 }
 
 void DualModeController::SetEventMaskPage2(CommandView command) {
-  auto command_view = bluetooth::hci::SetEventMaskPage2View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::SetEventMaskPage2View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Set Event Mask Page 2");
-  DEBUG(id_, "   event_mask_page_2=0x{:x}", command_view.GetEventMaskPage2());
+  DEBUG(id_, "   event_mask_page_2=0x{:x}", command_view->GetEventMaskPage2());
 
-  bredr_controller_.SetEventMaskPage2(command_view.GetEventMaskPage2());
-  le_controller_.SetEventMaskPage2(command_view.GetEventMaskPage2());
-  send_event_(bluetooth::hci::SetEventMaskPage2CompleteBuilder::Create(kNumCommandPackets,
-                                                                       ErrorCode::SUCCESS));
+  bredr_controller_.SetEventMaskPage2(command_view->GetEventMaskPage2());
+  le_controller_.SetEventMaskPage2(command_view->GetEventMaskPage2());
+  send_event_(
+          bluetooth::hci::SetEventMaskPage2CompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadLocalOobData(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLocalOobDataView::Create(command);
+  auto command_view = bluetooth::hci::ReadLocalOobDataView::Decode(command);
 
   DEBUG(id_, "<< Read Local Oob Data");
 
   std::array<uint8_t, 16> c{};
   std::array<uint8_t, 16> r{};
   bredr_controller_.ReadLocalOobData(&c, &r);
-  send_event_(bluetooth::hci::ReadLocalOobDataCompleteBuilder::Create(kNumCommandPackets,
-                                                                      ErrorCode::SUCCESS, c, r));
+  send_event_(bluetooth::hci::ReadLocalOobDataCompleteBuilder(kNumCommandPackets,
+                                                              ErrorCode::SUCCESS, c, r));
 }
 
 void DualModeController::ReadLocalOobExtendedData(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLocalOobExtendedDataView::Create(command);
+  auto command_view = bluetooth::hci::ReadLocalOobExtendedDataView::Decode(command);
 
   DEBUG(id_, "<< Read Local Oob Extended Data");
 
@@ -757,327 +743,325 @@ void DualModeController::ReadLocalOobExtendedData(CommandView command) {
   std::array<uint8_t, 16> c_256{};
   std::array<uint8_t, 16> r_256{};
   bredr_controller_.ReadLocalOobExtendedData(&c_192, &r_192, &c_256, &r_256);
-  send_event_(bluetooth::hci::ReadLocalOobExtendedDataCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadLocalOobExtendedDataCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, c_192, r_192, c_256, r_256));
 }
 
 void DualModeController::SetMinEncryptionKeySize(CommandView command) {
-  auto command_view = bluetooth::hci::SetMinEncryptionKeySizeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::SetMinEncryptionKeySizeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Set Min Encryption Key Size");
-  DEBUG(id_, "   min_encryption_key_size={}", command_view.GetMinEncryptionKeySize());
+  DEBUG(id_, "   min_encryption_key_size={}", command_view->GetMinEncryptionKeySize());
 
-  bredr_controller_.SetMinEncryptionKeySize(command_view.GetMinEncryptionKeySize());
-  send_event_(bluetooth::hci::SetMinEncryptionKeySizeCompleteBuilder::Create(kNumCommandPackets,
-                                                                             ErrorCode::SUCCESS));
+  bredr_controller_.SetMinEncryptionKeySize(command_view->GetMinEncryptionKeySize());
+  send_event_(bluetooth::hci::SetMinEncryptionKeySizeCompleteBuilder(kNumCommandPackets,
+                                                                     ErrorCode::SUCCESS));
 }
 
 void DualModeController::WriteSimplePairingMode(CommandView command) {
-  auto command_view = bluetooth::hci::WriteSimplePairingModeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteSimplePairingModeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Simple Pairing Mode");
   DEBUG(id_, "   simple_pairing_mode={}",
-        command_view.GetSimplePairingMode() == bluetooth::hci::Enable::ENABLED);
+        command_view->GetSimplePairingMode() == bluetooth::hci::Enable::ENABLED);
 
-  auto enabled = command_view.GetSimplePairingMode() == bluetooth::hci::Enable::ENABLED;
+  auto enabled = command_view->GetSimplePairingMode() == bluetooth::hci::Enable::ENABLED;
   bredr_controller_.SetSecureSimplePairingSupport(enabled);
-  send_event_(bluetooth::hci::WriteSimplePairingModeCompleteBuilder::Create(kNumCommandPackets,
-                                                                            ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::WriteSimplePairingModeCompleteBuilder(kNumCommandPackets,
+                                                                    ErrorCode::SUCCESS));
 }
 
 void DualModeController::ChangeConnectionPacketType(CommandView command) {
-  auto command_view = bluetooth::hci::ChangeConnectionPacketTypeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ChangeConnectionPacketTypeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Change Connection Packet Type");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
-  DEBUG(id_, "   packet_type=0x{:x}", command_view.GetPacketType());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
+  DEBUG(id_, "   packet_type=0x{:x}", command_view->GetPacketType());
 
-  uint16_t handle = command_view.GetConnectionHandle();
-  uint16_t packet_type = static_cast<uint16_t>(command_view.GetPacketType());
+  uint16_t handle = command_view->GetConnectionHandle();
+  uint16_t packet_type = static_cast<uint16_t>(command_view->GetPacketType());
 
   auto status = bredr_controller_.ChangeConnectionPacketType(handle, packet_type);
-  send_event_(bluetooth::hci::ChangeConnectionPacketTypeStatusBuilder::Create(status,
-                                                                              kNumCommandPackets));
+  send_event_(bluetooth::hci::ChangeConnectionPacketTypeStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::WriteLeHostSupport(CommandView command) {
-  auto command_view = bluetooth::hci::WriteLeHostSupportView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteLeHostSupportView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write LE Host Support");
   DEBUG(id_, "   le_supported_host={}",
-        command_view.GetLeSupportedHost() == bluetooth::hci::Enable::ENABLED);
+        command_view->GetLeSupportedHost() == bluetooth::hci::Enable::ENABLED);
 
-  auto le_support = command_view.GetLeSupportedHost() == bluetooth::hci::Enable::ENABLED;
+  auto le_support = command_view->GetLeSupportedHost() == bluetooth::hci::Enable::ENABLED;
   bredr_controller_.SetLeHostSupport(le_support);
-  send_event_(bluetooth::hci::WriteLeHostSupportCompleteBuilder::Create(kNumCommandPackets,
-                                                                        ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::WriteLeHostSupportCompleteBuilder(kNumCommandPackets,
+                                                                ErrorCode::SUCCESS));
 }
 
 void DualModeController::WriteSecureConnectionsHostSupport(CommandView command) {
-  auto command_view = bluetooth::hci::WriteSecureConnectionsHostSupportView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteSecureConnectionsHostSupportView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Secure Connections Host Support");
   DEBUG(id_, "   secure_connections_host_support={}",
-        command_view.GetSecureConnectionsHostSupport() == bluetooth::hci::Enable::ENABLED);
+        command_view->GetSecureConnectionsHostSupport() == bluetooth::hci::Enable::ENABLED);
 
-  bredr_controller_.SetSecureConnectionsSupport(command_view.GetSecureConnectionsHostSupport() ==
+  bredr_controller_.SetSecureConnectionsSupport(command_view->GetSecureConnectionsHostSupport() ==
                                                 bluetooth::hci::Enable::ENABLED);
-  send_event_(bluetooth::hci::WriteSecureConnectionsHostSupportCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::WriteSecureConnectionsHostSupportCompleteBuilder(kNumCommandPackets,
+                                                                               ErrorCode::SUCCESS));
 }
 
 void DualModeController::SetEventMask(CommandView command) {
-  auto command_view = bluetooth::hci::SetEventMaskView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::SetEventMaskView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Set Event Mask");
-  DEBUG(id_, "   event_mask=0x{:x}", command_view.GetEventMask());
+  DEBUG(id_, "   event_mask=0x{:x}", command_view->GetEventMask());
 
-  bredr_controller_.SetEventMask(command_view.GetEventMask());
-  le_controller_.SetEventMask(command_view.GetEventMask());
-  send_event_(bluetooth::hci::SetEventMaskCompleteBuilder::Create(kNumCommandPackets,
-                                                                  ErrorCode::SUCCESS));
+  bredr_controller_.SetEventMask(command_view->GetEventMask());
+  le_controller_.SetEventMask(command_view->GetEventMask());
+  send_event_(bluetooth::hci::SetEventMaskCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadInquiryMode(CommandView command) {
-  auto command_view = bluetooth::hci::ReadInquiryModeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadInquiryModeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Inquiry Mode");
 
   bluetooth::hci::InquiryMode inquiry_mode = bluetooth::hci::InquiryMode::STANDARD;
-  send_event_(bluetooth::hci::ReadInquiryModeCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS, inquiry_mode));
+  send_event_(bluetooth::hci::ReadInquiryModeCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS,
+                                                             inquiry_mode));
 }
 
 void DualModeController::WriteInquiryMode(CommandView command) {
-  auto command_view = bluetooth::hci::WriteInquiryModeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteInquiryModeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Inquiry Mode");
-  DEBUG(id_, "   inquiry_mode={}", bluetooth::hci::InquiryModeText(command_view.GetInquiryMode()));
+  DEBUG(id_, "   inquiry_mode={}",
+        bluetooth::hci::InquiryModeToString(command_view->GetInquiryMode()));
 
-  bredr_controller_.SetInquiryMode(static_cast<uint8_t>(command_view.GetInquiryMode()));
-  send_event_(bluetooth::hci::WriteInquiryModeCompleteBuilder::Create(kNumCommandPackets,
-                                                                      ErrorCode::SUCCESS));
+  bredr_controller_.SetInquiryMode(static_cast<uint8_t>(command_view->GetInquiryMode()));
+  send_event_(
+          bluetooth::hci::WriteInquiryModeCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadPageScanType(CommandView command) {
-  auto command_view = bluetooth::hci::ReadPageScanTypeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadPageScanTypeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Page Scan Type");
 
   bluetooth::hci::PageScanType page_scan_type = bluetooth::hci::PageScanType::STANDARD;
-  send_event_(bluetooth::hci::ReadPageScanTypeCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS, page_scan_type));
+  send_event_(bluetooth::hci::ReadPageScanTypeCompleteBuilder(kNumCommandPackets,
+                                                              ErrorCode::SUCCESS, page_scan_type));
 }
 
 void DualModeController::WritePageScanType(CommandView command) {
-  auto command_view = bluetooth::hci::WritePageScanTypeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WritePageScanTypeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Page Scan Type");
   DEBUG(id_, "   page_scan_type={}",
-        bluetooth::hci::PageScanTypeText(command_view.GetPageScanType()));
+        bluetooth::hci::PageScanTypeToString(command_view->GetPageScanType()));
 
-  send_event_(bluetooth::hci::WritePageScanTypeCompleteBuilder::Create(kNumCommandPackets,
-                                                                       ErrorCode::SUCCESS));
+  send_event_(
+          bluetooth::hci::WritePageScanTypeCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadInquiryScanType(CommandView command) {
-  auto command_view = bluetooth::hci::ReadInquiryScanTypeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadInquiryScanTypeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Inquiry Scan Type");
 
   bluetooth::hci::InquiryScanType inquiry_scan_type = bluetooth::hci::InquiryScanType::STANDARD;
-  send_event_(bluetooth::hci::ReadInquiryScanTypeCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadInquiryScanTypeCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, inquiry_scan_type));
 }
 
 void DualModeController::WriteInquiryScanType(CommandView command) {
-  auto command_view = bluetooth::hci::WriteInquiryScanTypeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteInquiryScanTypeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Inquiry Scan Type");
   DEBUG(id_, "   inquiry_scan_type={}",
-        bluetooth::hci::InquiryScanTypeText(command_view.GetInquiryScanType()));
+        bluetooth::hci::InquiryScanTypeToString(command_view->GetInquiryScanType()));
 
-  send_event_(bluetooth::hci::WriteInquiryScanTypeCompleteBuilder::Create(kNumCommandPackets,
-                                                                          ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::WriteInquiryScanTypeCompleteBuilder(kNumCommandPackets,
+                                                                  ErrorCode::SUCCESS));
 }
 
 void DualModeController::ChangeConnectionLinkKey(CommandView command) {
-  auto command_view = bluetooth::hci::ChangeConnectionLinkKeyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ChangeConnectionLinkKeyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Change Connection Link Key");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
-  uint16_t handle = command_view.GetConnectionHandle();
+  uint16_t handle = command_view->GetConnectionHandle();
   auto status = bredr_controller_.ChangeConnectionLinkKey(handle);
 
-  send_event_(
-          bluetooth::hci::ChangeConnectionLinkKeyStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::ChangeConnectionLinkKeyStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::CentralLinkKey(CommandView command) {
-  auto command_view = bluetooth::hci::CentralLinkKeyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::CentralLinkKeyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Central Link Key");
-  DEBUG(id_, "   key_flag={}", bluetooth::hci::KeyFlagText(command_view.GetKeyFlag()));
+  DEBUG(id_, "   key_flag={}", bluetooth::hci::KeyFlagToString(command_view->GetKeyFlag()));
 
-  uint8_t key_flag = static_cast<uint8_t>(command_view.GetKeyFlag());
+  uint8_t key_flag = static_cast<uint8_t>(command_view->GetKeyFlag());
   auto status = bredr_controller_.CentralLinkKey(key_flag);
 
-  send_event_(bluetooth::hci::CentralLinkKeyStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::CentralLinkKeyStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::WriteAuthenticationEnable(CommandView command) {
-  auto command_view = bluetooth::hci::WriteAuthenticationEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteAuthenticationEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Authentication Enable");
   DEBUG(id_, "   authentication_enable={}",
-        bluetooth::hci::AuthenticationEnableText(command_view.GetAuthenticationEnable()));
+        bluetooth::hci::AuthenticationEnableToString(command_view->GetAuthenticationEnable()));
 
-  bredr_controller_.SetAuthenticationEnable(command_view.GetAuthenticationEnable());
-  send_event_(bluetooth::hci::WriteAuthenticationEnableCompleteBuilder::Create(kNumCommandPackets,
-                                                                               ErrorCode::SUCCESS));
+  bredr_controller_.SetAuthenticationEnable(command_view->GetAuthenticationEnable());
+  send_event_(bluetooth::hci::WriteAuthenticationEnableCompleteBuilder(kNumCommandPackets,
+                                                                       ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadAuthenticationEnable(CommandView command) {
-  auto command_view = bluetooth::hci::ReadAuthenticationEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadAuthenticationEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Authentication Enable");
 
-  send_event_(bluetooth::hci::ReadAuthenticationEnableCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadAuthenticationEnableCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS,
           static_cast<bluetooth::hci::AuthenticationEnable>(
                   bredr_controller_.GetAuthenticationEnable())));
 }
 
 void DualModeController::ReadClassOfDevice(CommandView command) {
-  auto command_view = bluetooth::hci::ReadClassOfDeviceView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadClassOfDeviceView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Class of Device");
 
-  send_event_(bluetooth::hci::ReadClassOfDeviceCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadClassOfDeviceCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, bredr_controller_.GetClassOfDevice()));
 }
 
 void DualModeController::WriteClassOfDevice(CommandView command) {
-  auto command_view = bluetooth::hci::WriteClassOfDeviceView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteClassOfDeviceView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Class of Device");
-  DEBUG(id_, "   class_of_device=0x{:x}", command_view.GetClassOfDevice());
+  DEBUG(id_, "   class_of_device=0x{:x}", command_view->GetClassOfDevice());
 
-  bredr_controller_.SetClassOfDevice(command_view.GetClassOfDevice());
-  send_event_(bluetooth::hci::WriteClassOfDeviceCompleteBuilder::Create(kNumCommandPackets,
-                                                                        ErrorCode::SUCCESS));
+  bredr_controller_.SetClassOfDevice(command_view->GetClassOfDevice());
+  send_event_(bluetooth::hci::WriteClassOfDeviceCompleteBuilder(kNumCommandPackets,
+                                                                ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadPageTimeout(CommandView command) {
-  auto command_view = bluetooth::hci::ReadPageTimeoutView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadPageTimeoutView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Page Timeout");
 
   uint16_t page_timeout = bredr_controller_.GetPageTimeout();
-  send_event_(bluetooth::hci::ReadPageTimeoutCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS, page_timeout));
+  send_event_(bluetooth::hci::ReadPageTimeoutCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS,
+                                                             page_timeout));
 }
 
 void DualModeController::WritePageTimeout(CommandView command) {
-  auto command_view = bluetooth::hci::WritePageTimeoutView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WritePageTimeoutView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Page Timeout");
-  DEBUG(id_, "   page_timeout={}", command_view.GetPageTimeout());
+  DEBUG(id_, "   page_timeout={}", command_view->GetPageTimeout());
 
-  bredr_controller_.SetPageTimeout(command_view.GetPageTimeout());
-  send_event_(bluetooth::hci::WritePageTimeoutCompleteBuilder::Create(kNumCommandPackets,
-                                                                      ErrorCode::SUCCESS));
+  bredr_controller_.SetPageTimeout(command_view->GetPageTimeout());
+  send_event_(
+          bluetooth::hci::WritePageTimeoutCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::HoldMode(CommandView command) {
-  auto command_view = bluetooth::hci::HoldModeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
-  uint16_t hold_mode_max_interval = command_view.GetHoldModeMaxInterval();
-  uint16_t hold_mode_min_interval = command_view.GetHoldModeMinInterval();
+  auto command_view = bluetooth::hci::HoldModeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
+  uint16_t hold_mode_max_interval = command_view->GetHoldModeMaxInterval();
+  uint16_t hold_mode_min_interval = command_view->GetHoldModeMinInterval();
 
   DEBUG(id_, "<< Hold Mode");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   auto status = bredr_controller_.HoldMode(handle, hold_mode_max_interval, hold_mode_min_interval);
 
-  send_event_(bluetooth::hci::HoldModeStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::HoldModeStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::SniffMode(CommandView command) {
-  auto command_view = bluetooth::hci::SniffModeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
-  uint16_t sniff_max_interval = command_view.GetSniffMaxInterval();
-  uint16_t sniff_min_interval = command_view.GetSniffMinInterval();
-  uint16_t sniff_attempt = command_view.GetSniffAttempt();
-  uint16_t sniff_timeout = command_view.GetSniffTimeout();
+  auto command_view = bluetooth::hci::SniffModeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
+  uint16_t sniff_max_interval = command_view->GetSniffMaxInterval();
+  uint16_t sniff_min_interval = command_view->GetSniffMinInterval();
+  uint16_t sniff_attempt = command_view->GetSniffAttempt();
+  uint16_t sniff_timeout = command_view->GetSniffTimeout();
 
   DEBUG(id_, "<< Sniff Mode");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   auto status = bredr_controller_.SniffMode(handle, sniff_max_interval, sniff_min_interval,
                                             sniff_attempt, sniff_timeout);
 
-  send_event_(bluetooth::hci::SniffModeStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::SniffModeStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::ExitSniffMode(CommandView command) {
-  auto command_view = bluetooth::hci::ExitSniffModeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ExitSniffModeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Exit Sniff Mode");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
-  auto status = bredr_controller_.ExitSniffMode(command_view.GetConnectionHandle());
+  auto status = bredr_controller_.ExitSniffMode(command_view->GetConnectionHandle());
 
-  send_event_(bluetooth::hci::ExitSniffModeStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::ExitSniffModeStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::QosSetup(CommandView command) {
-  auto command_view = bluetooth::hci::QosSetupView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
-  uint8_t service_type = static_cast<uint8_t>(command_view.GetServiceType());
-  uint32_t token_rate = command_view.GetTokenRate();
-  uint32_t peak_bandwidth = command_view.GetPeakBandwidth();
-  uint32_t latency = command_view.GetLatency();
-  uint32_t delay_variation = command_view.GetDelayVariation();
+  auto command_view = bluetooth::hci::QosSetupView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
+  uint8_t service_type = static_cast<uint8_t>(command_view->GetServiceType());
+  uint32_t token_rate = command_view->GetTokenRate();
+  uint32_t peak_bandwidth = command_view->GetPeakBandwidth();
+  uint32_t latency = command_view->GetLatency();
+  uint32_t delay_variation = command_view->GetDelayVariation();
 
   DEBUG(id_, "<< Qos Setup");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   auto status = bredr_controller_.QosSetup(handle, service_type, token_rate, peak_bandwidth,
                                            latency, delay_variation);
 
-  send_event_(bluetooth::hci::QosSetupStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::QosSetupStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::RoleDiscovery(CommandView command) {
-  auto command_view = bluetooth::hci::RoleDiscoveryView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::RoleDiscoveryView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Role Discovery");
   DEBUG(id_, "   connection_handle=0x{:x}", handle);
@@ -1085,60 +1069,61 @@ void DualModeController::RoleDiscovery(CommandView command) {
   auto role = bluetooth::hci::Role::CENTRAL;
   auto status = bredr_controller_.RoleDiscovery(handle, &role);
 
-  send_event_(bluetooth::hci::RoleDiscoveryCompleteBuilder::Create(kNumCommandPackets, status,
-                                                                   handle, role));
+  send_event_(
+          bluetooth::hci::RoleDiscoveryCompleteBuilder(kNumCommandPackets, status, handle, role));
 }
 
 void DualModeController::ReadDefaultLinkPolicySettings(CommandView command) {
-  auto command_view = bluetooth::hci::ReadDefaultLinkPolicySettingsView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadDefaultLinkPolicySettingsView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Default Link Policy Settings");
 
   uint16_t settings = 0;
   auto status = bredr_controller_.ReadDefaultLinkPolicySettings(&settings);
-  send_event_(bluetooth::hci::ReadDefaultLinkPolicySettingsCompleteBuilder::Create(
-          kNumCommandPackets, status, settings));
+  send_event_(bluetooth::hci::ReadDefaultLinkPolicySettingsCompleteBuilder(kNumCommandPackets,
+                                                                           status, settings));
 }
 
 void DualModeController::WriteDefaultLinkPolicySettings(CommandView command) {
-  auto command_view = bluetooth::hci::WriteDefaultLinkPolicySettingsView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteDefaultLinkPolicySettingsView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Default Link Policy Settings");
-  DEBUG(id_, "   default_link_policy_settings=0x{:x}", command_view.GetDefaultLinkPolicySettings());
+  DEBUG(id_, "   default_link_policy_settings=0x{:x}",
+        command_view->GetDefaultLinkPolicySettings());
 
   ErrorCode status = bredr_controller_.WriteDefaultLinkPolicySettings(
-          command_view.GetDefaultLinkPolicySettings());
-  send_event_(bluetooth::hci::WriteDefaultLinkPolicySettingsCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetDefaultLinkPolicySettings());
+  send_event_(bluetooth::hci::WriteDefaultLinkPolicySettingsCompleteBuilder(kNumCommandPackets,
+                                                                            status));
 }
 
 void DualModeController::SniffSubrating(CommandView command) {
-  auto command_view = bluetooth::hci::SniffSubratingView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::SniffSubratingView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Sniff Subrating");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
-  auto status = bredr_controller_.SniffSubrating(connection_handle, command_view.GetMaxLatency(),
-                                                 command_view.GetMinRemoteTimeout(),
-                                                 command_view.GetMinLocalTimeout());
-  send_event_(bluetooth::hci::SniffSubratingCompleteBuilder::Create(kNumCommandPackets, status,
-                                                                    connection_handle));
+  auto status = bredr_controller_.SniffSubrating(connection_handle, command_view->GetMaxLatency(),
+                                                 command_view->GetMinRemoteTimeout(),
+                                                 command_view->GetMinLocalTimeout());
+  send_event_(bluetooth::hci::SniffSubratingCompleteBuilder(kNumCommandPackets, status,
+                                                            connection_handle));
 }
 
 void DualModeController::FlowSpecification(CommandView command) {
-  auto command_view = bluetooth::hci::FlowSpecificationView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
-  uint8_t flow_direction = static_cast<uint8_t>(command_view.GetFlowDirection());
-  uint8_t service_type = static_cast<uint8_t>(command_view.GetServiceType());
-  uint32_t token_rate = command_view.GetTokenRate();
-  uint32_t token_bucket_size = command_view.GetTokenBucketSize();
-  uint32_t peak_bandwidth = command_view.GetPeakBandwidth();
-  uint32_t access_latency = command_view.GetAccessLatency();
+  auto command_view = bluetooth::hci::FlowSpecificationView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
+  uint8_t flow_direction = static_cast<uint8_t>(command_view->GetFlowDirection());
+  uint8_t service_type = static_cast<uint8_t>(command_view->GetServiceType());
+  uint32_t token_rate = command_view->GetTokenRate();
+  uint32_t token_bucket_size = command_view->GetTokenBucketSize();
+  uint32_t peak_bandwidth = command_view->GetPeakBandwidth();
+  uint32_t access_latency = command_view->GetAccessLatency();
 
   DEBUG(id_, "<< Flow Specification");
   DEBUG(id_, "   connection_handle=0x{:x}", handle);
@@ -1147,13 +1132,13 @@ void DualModeController::FlowSpecification(CommandView command) {
           bredr_controller_.FlowSpecification(handle, flow_direction, service_type, token_rate,
                                               token_bucket_size, peak_bandwidth, access_latency);
 
-  send_event_(bluetooth::hci::FlowSpecificationStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::FlowSpecificationStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::ReadLinkPolicySettings(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLinkPolicySettingsView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::ReadLinkPolicySettingsView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Read Link Policy Settings");
   DEBUG(id_, "   connection_handle=0x{:x}", handle);
@@ -1161,15 +1146,15 @@ void DualModeController::ReadLinkPolicySettings(CommandView command) {
   uint16_t settings = 0;
   auto status = bredr_controller_.ReadLinkPolicySettings(handle, &settings);
 
-  send_event_(bluetooth::hci::ReadLinkPolicySettingsCompleteBuilder::Create(
-          kNumCommandPackets, status, handle, settings));
+  send_event_(bluetooth::hci::ReadLinkPolicySettingsCompleteBuilder(kNumCommandPackets, status,
+                                                                    handle, settings));
 }
 
 void DualModeController::WriteLinkPolicySettings(CommandView command) {
-  auto command_view = bluetooth::hci::WriteLinkPolicySettingsView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
-  uint16_t settings = command_view.GetLinkPolicySettings();
+  auto command_view = bluetooth::hci::WriteLinkPolicySettingsView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
+  uint16_t settings = command_view->GetLinkPolicySettings();
 
   DEBUG(id_, "<< Write Link Policy Settings");
   DEBUG(id_, "   connection_handle=0x{:x}", handle);
@@ -1177,202 +1162,201 @@ void DualModeController::WriteLinkPolicySettings(CommandView command) {
 
   auto status = bredr_controller_.WriteLinkPolicySettings(handle, settings);
 
-  send_event_(bluetooth::hci::WriteLinkPolicySettingsCompleteBuilder::Create(kNumCommandPackets,
-                                                                             status, handle));
+  send_event_(bluetooth::hci::WriteLinkPolicySettingsCompleteBuilder(kNumCommandPackets, status,
+                                                                     handle));
 }
 
 void DualModeController::WriteLinkSupervisionTimeout(CommandView command) {
-  auto command_view = bluetooth::hci::WriteLinkSupervisionTimeoutView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
-  uint16_t timeout = command_view.GetLinkSupervisionTimeout();
+  auto command_view = bluetooth::hci::WriteLinkSupervisionTimeoutView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
+  uint16_t timeout = command_view->GetLinkSupervisionTimeout();
 
   DEBUG(id_, "<< Write Link Supervision Timeout");
   DEBUG(id_, "   connection_handle=0x{:x}", handle);
   DEBUG(id_, "   link_supervision_timeout={}", timeout);
 
   auto status = bredr_controller_.WriteLinkSupervisionTimeout(handle, timeout);
-  send_event_(bluetooth::hci::WriteLinkSupervisionTimeoutCompleteBuilder::Create(kNumCommandPackets,
-                                                                                 status, handle));
+  send_event_(bluetooth::hci::WriteLinkSupervisionTimeoutCompleteBuilder(kNumCommandPackets, status,
+                                                                         handle));
 }
 
 void DualModeController::ReadLocalName(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLocalNameView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadLocalNameView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Local Name");
 
-  send_event_(bluetooth::hci::ReadLocalNameCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS, bredr_controller_.GetLocalName()));
+  send_event_(bluetooth::hci::ReadLocalNameCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS,
+                                                           bredr_controller_.GetLocalName()));
 }
 
 void DualModeController::WriteLocalName(CommandView command) {
-  auto command_view = bluetooth::hci::WriteLocalNameView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteLocalNameView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Local Name");
 
-  bredr_controller_.WriteLocalName(command_view.GetLocalName());
-  send_event_(bluetooth::hci::WriteLocalNameCompleteBuilder::Create(kNumCommandPackets,
-                                                                    ErrorCode::SUCCESS));
+  bredr_controller_.WriteLocalName(command_view->GetLocalName());
+  send_event_(
+          bluetooth::hci::WriteLocalNameCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::WriteExtendedInquiryResponse(CommandView command) {
-  auto command_view = bluetooth::hci::WriteExtendedInquiryResponseView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteExtendedInquiryResponseView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Extended Inquiry Response");
 
   bredr_controller_.WriteExtendedInquiryResponse(
-          command_view.GetFecRequired() == bluetooth::hci::FecRequired::REQUIRED,
-          command_view.GetExtendedInquiryResponse());
-  send_event_(bluetooth::hci::WriteExtendedInquiryResponseCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS));
+          command_view->GetFecRequired() == bluetooth::hci::FecRequired::REQUIRED,
+          command_view->GetExtendedInquiryResponse());
+  send_event_(bluetooth::hci::WriteExtendedInquiryResponseCompleteBuilder(kNumCommandPackets,
+                                                                          ErrorCode::SUCCESS));
 }
 
 void DualModeController::RefreshEncryptionKey(CommandView command) {
-  auto command_view = bluetooth::hci::RefreshEncryptionKeyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::RefreshEncryptionKeyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Refresh Encryption Key");
   DEBUG(id_, "   connection_handle=0x{:x}", handle);
 
-  send_event_(bluetooth::hci::RefreshEncryptionKeyStatusBuilder::Create(ErrorCode::SUCCESS,
-                                                                        kNumCommandPackets));
+  send_event_(bluetooth::hci::RefreshEncryptionKeyStatusBuilder(ErrorCode::SUCCESS,
+                                                                kNumCommandPackets));
   // TODO: Support this in the link layer
-  send_event_(
-          bluetooth::hci::EncryptionKeyRefreshCompleteBuilder::Create(ErrorCode::SUCCESS, handle));
+  send_event_(bluetooth::hci::EncryptionKeyRefreshCompleteBuilder(ErrorCode::SUCCESS, handle));
 }
 
 void DualModeController::ReadVoiceSetting(CommandView command) {
-  auto command_view = bluetooth::hci::ReadVoiceSettingView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadVoiceSettingView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Voice Setting");
 
-  send_event_(bluetooth::hci::ReadVoiceSettingCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadVoiceSettingCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, bredr_controller_.GetVoiceSetting()));
 }
 
 void DualModeController::WriteVoiceSetting(CommandView command) {
-  auto command_view = bluetooth::hci::WriteVoiceSettingView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteVoiceSettingView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Voice Setting");
-  DEBUG(id_, "   voice_setting=0x{:x}", command_view.GetVoiceSetting());
+  DEBUG(id_, "   voice_setting=0x{:x}", command_view->GetVoiceSetting());
 
-  bredr_controller_.SetVoiceSetting(command_view.GetVoiceSetting());
+  bredr_controller_.SetVoiceSetting(command_view->GetVoiceSetting());
 
-  send_event_(bluetooth::hci::WriteVoiceSettingCompleteBuilder::Create(kNumCommandPackets,
-                                                                       ErrorCode::SUCCESS));
+  send_event_(
+          bluetooth::hci::WriteVoiceSettingCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadNumberOfSupportedIac(CommandView command) {
-  auto command_view = bluetooth::hci::ReadNumberOfSupportedIacView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadNumberOfSupportedIacView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Number of Supported Iac");
 
-  send_event_(bluetooth::hci::ReadNumberOfSupportedIacCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadNumberOfSupportedIacCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.num_supported_iac));
 }
 
 void DualModeController::ReadCurrentIacLap(CommandView command) {
-  auto command_view = bluetooth::hci::ReadCurrentIacLapView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadCurrentIacLapView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Current Iac Lap");
 
-  send_event_(bluetooth::hci::ReadCurrentIacLapCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadCurrentIacLapCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, bredr_controller_.ReadCurrentIacLap()));
 }
 
 void DualModeController::WriteCurrentIacLap(CommandView command) {
-  auto command_view = bluetooth::hci::WriteCurrentIacLapView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteCurrentIacLapView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Current Iac Lap");
 
-  bredr_controller_.WriteCurrentIacLap(command_view.GetLapsToWrite());
-  send_event_(bluetooth::hci::WriteCurrentIacLapCompleteBuilder::Create(kNumCommandPackets,
-                                                                        ErrorCode::SUCCESS));
+  bredr_controller_.WriteCurrentIacLap(command_view->GetLapsToWrite());
+  send_event_(bluetooth::hci::WriteCurrentIacLapCompleteBuilder(kNumCommandPackets,
+                                                                ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadPageScanActivity(CommandView command) {
-  auto command_view = bluetooth::hci::ReadPageScanActivityView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadPageScanActivityView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Page Scan Activity");
 
   uint16_t interval = 0x1000;
   uint16_t window = 0x0012;
-  send_event_(bluetooth::hci::ReadPageScanActivityCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadPageScanActivityCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, interval, window));
 }
 
 void DualModeController::WritePageScanActivity(CommandView command) {
-  auto command_view = bluetooth::hci::WritePageScanActivityView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WritePageScanActivityView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Page Scan Activity");
 
-  send_event_(bluetooth::hci::WritePageScanActivityCompleteBuilder::Create(kNumCommandPackets,
-                                                                           ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::WritePageScanActivityCompleteBuilder(kNumCommandPackets,
+                                                                   ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadInquiryScanActivity(CommandView command) {
-  auto command_view = bluetooth::hci::ReadInquiryScanActivityView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadInquiryScanActivityView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Inquiry Scan Activity");
 
   uint16_t interval = 0x1000;
   uint16_t window = 0x0012;
-  send_event_(bluetooth::hci::ReadInquiryScanActivityCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadInquiryScanActivityCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, interval, window));
 }
 
 void DualModeController::WriteInquiryScanActivity(CommandView command) {
-  auto command_view = bluetooth::hci::WriteInquiryScanActivityView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteInquiryScanActivityView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Inquiry Scan Activity");
 
-  send_event_(bluetooth::hci::WriteInquiryScanActivityCompleteBuilder::Create(kNumCommandPackets,
-                                                                              ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::WriteInquiryScanActivityCompleteBuilder(kNumCommandPackets,
+                                                                      ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadScanEnable(CommandView command) {
-  auto command_view = bluetooth::hci::ReadScanEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadScanEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Scan Enable");
 
   bluetooth::hci::ScanEnable scan_enable = bluetooth::hci::ScanEnable::NO_SCANS;
   bredr_controller_.ReadScanEnable(&scan_enable);
 
-  send_event_(bluetooth::hci::ReadScanEnableCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS, scan_enable));
+  send_event_(bluetooth::hci::ReadScanEnableCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS,
+                                                            scan_enable));
 }
 
 void DualModeController::WriteScanEnable(CommandView command) {
-  auto command_view = bluetooth::hci::WriteScanEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  bluetooth::hci::ScanEnable scan_enable = command_view.GetScanEnable();
+  auto command_view = bluetooth::hci::WriteScanEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  bluetooth::hci::ScanEnable scan_enable = command_view->GetScanEnable();
 
   DEBUG(id_, "<< Write Scan Enable");
-  DEBUG(id_, "   scan_enable={}", bluetooth::hci::ScanEnableText(scan_enable));
+  DEBUG(id_, "   scan_enable={}", bluetooth::hci::ScanEnableToString(scan_enable));
 
   bredr_controller_.WriteScanEnable(scan_enable);
-  send_event_(bluetooth::hci::WriteScanEnableCompleteBuilder::Create(kNumCommandPackets,
-                                                                     ErrorCode::SUCCESS));
+  send_event_(
+          bluetooth::hci::WriteScanEnableCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadTransmitPowerLevel(CommandView command) {
-  auto command_view = bluetooth::hci::ReadTransmitPowerLevelView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::ReadTransmitPowerLevelView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Read Transmit Power Level");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
@@ -1381,14 +1365,14 @@ void DualModeController::ReadTransmitPowerLevel(CommandView command) {
                              ? ErrorCode::SUCCESS
                              : ErrorCode::UNKNOWN_CONNECTION;
 
-  send_event_(bluetooth::hci::ReadTransmitPowerLevelCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadTransmitPowerLevelCompleteBuilder(
           kNumCommandPackets, status, connection_handle, kTransmitPowerLevel));
 }
 
 void DualModeController::ReadEnhancedTransmitPowerLevel(CommandView command) {
-  auto command_view = bluetooth::hci::ReadEnhancedTransmitPowerLevelView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::ReadEnhancedTransmitPowerLevelView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< Read Enhanced Transmit Power Level");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
@@ -1397,14 +1381,14 @@ void DualModeController::ReadEnhancedTransmitPowerLevel(CommandView command) {
                              ? ErrorCode::SUCCESS
                              : ErrorCode::UNKNOWN_CONNECTION;
 
-  send_event_(bluetooth::hci::ReadEnhancedTransmitPowerLevelCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadEnhancedTransmitPowerLevelCompleteBuilder(
           kNumCommandPackets, status, connection_handle, kTransmitPowerLevel, kTransmitPowerLevel,
           kTransmitPowerLevel));
 }
 
 void DualModeController::ReadSynchronousFlowControlEnable(CommandView command) {
-  auto command_view = bluetooth::hci::ReadSynchronousFlowControlEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadSynchronousFlowControlEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Synchronous Flow Control Enable");
 
@@ -1412,44 +1396,45 @@ void DualModeController::ReadSynchronousFlowControlEnable(CommandView command) {
   if (bredr_controller_.GetScoFlowControlEnable()) {
     enabled = bluetooth::hci::Enable::ENABLED;
   }
-  send_event_(bluetooth::hci::ReadSynchronousFlowControlEnableCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadSynchronousFlowControlEnableCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, enabled));
 }
 
 void DualModeController::WriteSynchronousFlowControlEnable(CommandView command) {
-  auto command_view = bluetooth::hci::WriteSynchronousFlowControlEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  auto enabled = command_view.GetEnable() == bluetooth::hci::Enable::ENABLED;
+  auto command_view = bluetooth::hci::WriteSynchronousFlowControlEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  auto enabled = command_view->GetEnable() == bluetooth::hci::Enable::ENABLED;
 
   DEBUG(id_, "<< Write Synchronous Flow Control Enable");
   DEBUG(id_, "   enable={}", enabled);
 
   bredr_controller_.SetScoFlowControlEnable(enabled);
-  send_event_(bluetooth::hci::WriteSynchronousFlowControlEnableCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::WriteSynchronousFlowControlEnableCompleteBuilder(kNumCommandPackets,
+                                                                               ErrorCode::SUCCESS));
 }
 
 void DualModeController::SetEventFilter(CommandView command) {
-  auto command_view = bluetooth::hci::SetEventFilterView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::SetEventFilterView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Set Event Filter");
-  DEBUG(id_, "   filter_type={}", bluetooth::hci::FilterTypeText(command_view.GetFilterType()));
+  DEBUG(id_, "   filter_type={}",
+        bluetooth::hci::FilterTypeToString(command_view->GetFilterType()));
 
-  if (command_view.GetFilterType() != bluetooth::hci::FilterType::CLEAR_ALL_FILTERS) {
+  if (command_view->GetFilterType() != bluetooth::hci::FilterType::CLEAR_ALL_FILTERS) {
     FATAL("unsupported event filter type");
   }
 
-  send_event_(bluetooth::hci::SetEventFilterCompleteBuilder::Create(kNumCommandPackets,
-                                                                    ErrorCode::SUCCESS));
+  send_event_(
+          bluetooth::hci::SetEventFilterCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::Inquiry(CommandView command) {
-  auto command_view = bluetooth::hci::InquiryView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  auto lap = command_view.GetLap().lap_;
-  auto inquiry_length = command_view.GetInquiryLength();
-  auto num_responses = command_view.GetNumResponses();
+  auto command_view = bluetooth::hci::InquiryView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  auto lap = command_view->GetLap().lap_;
+  auto inquiry_length = command_view->GetInquiryLength();
+  auto num_responses = command_view->GetNumResponses();
 
   DEBUG(id_, "<< Inquiry");
   DEBUG(id_, "   LAP={}", lap);
@@ -1457,91 +1442,89 @@ void DualModeController::Inquiry(CommandView command) {
   DEBUG(id_, "   num_responses={}", num_responses);
 
   auto status = bredr_controller_.Inquiry(lap, inquiry_length, num_responses);
-  send_event_(bluetooth::hci::InquiryStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::InquiryStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::InquiryCancel(CommandView command) {
-  auto command_view = bluetooth::hci::InquiryCancelView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::InquiryCancelView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Inquiry Cancel");
 
   auto status = bredr_controller_.InquiryCancel();
-  send_event_(bluetooth::hci::InquiryCancelCompleteBuilder::Create(kNumCommandPackets, status));
+  send_event_(bluetooth::hci::InquiryCancelCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::AcceptConnectionRequest(CommandView command) {
-  auto command_view = bluetooth::hci::AcceptConnectionRequestView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  Address bd_addr = command_view.GetBdAddr();
+  auto command_view = bluetooth::hci::AcceptConnectionRequestView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  Address bd_addr = command_view->GetBdAddr();
   bool try_role_switch =
-          command_view.GetRole() == bluetooth::hci::AcceptConnectionRequestRole::BECOME_CENTRAL;
+          command_view->GetRole() == bluetooth::hci::AcceptConnectionRequestRole::BECOME_CENTRAL;
 
   DEBUG(id_, "<< Accept Connection Request");
   DEBUG(id_, "   bd_addr={}", bd_addr);
   DEBUG(id_, "   try_role_switch={}", try_role_switch);
 
   auto status = bredr_controller_.AcceptConnectionRequest(bd_addr, try_role_switch);
-  send_event_(
-          bluetooth::hci::AcceptConnectionRequestStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::AcceptConnectionRequestStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::RejectConnectionRequest(CommandView command) {
-  auto command_view = bluetooth::hci::RejectConnectionRequestView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  Address bd_addr = command_view.GetBdAddr();
-  auto reason = command_view.GetReason();
+  auto command_view = bluetooth::hci::RejectConnectionRequestView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  Address bd_addr = command_view->GetBdAddr();
+  auto reason = command_view->GetReason();
 
   DEBUG(id_, "<< Reject Connection Request");
   DEBUG(id_, "   bd_addr={}", bd_addr);
-  DEBUG(id_, "   reason={}", bluetooth::hci::RejectConnectionReasonText(reason));
+  DEBUG(id_, "   reason={}", bluetooth::hci::RejectConnectionReasonToString(reason));
 
   auto status = bredr_controller_.RejectConnectionRequest(bd_addr, static_cast<uint8_t>(reason));
-  send_event_(
-          bluetooth::hci::RejectConnectionRequestStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::RejectConnectionRequestStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::DeleteStoredLinkKey(CommandView command) {
-  auto command_view = bluetooth::hci::DeleteStoredLinkKeyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::DeleteStoredLinkKeyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Delete Stored Link Key");
 
-  send_event_(bluetooth::hci::DeleteStoredLinkKeyCompleteBuilder::Create(kNumCommandPackets,
-                                                                         ErrorCode::SUCCESS, 0));
+  send_event_(bluetooth::hci::DeleteStoredLinkKeyCompleteBuilder(kNumCommandPackets,
+                                                                 ErrorCode::SUCCESS, 0));
 }
 
 void DualModeController::RemoteNameRequest(CommandView command) {
-  auto command_view = bluetooth::hci::RemoteNameRequestView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  Address bd_addr = command_view.GetBdAddr();
+  auto command_view = bluetooth::hci::RemoteNameRequestView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  Address bd_addr = command_view->GetBdAddr();
   uint8_t page_scan_repetition_mode =
-          static_cast<uint8_t>(command_view.GetPageScanRepetitionMode());
+          static_cast<uint8_t>(command_view->GetPageScanRepetitionMode());
 
   DEBUG(id_, "<< Remote Name Request");
   DEBUG(id_, "   bd_addr={}", bd_addr);
   DEBUG(id_, "   page_scan_repetition_mode={}", page_scan_repetition_mode);
 
   auto status = bredr_controller_.RemoteNameRequest(bd_addr, page_scan_repetition_mode, 0);
-  send_event_(bluetooth::hci::RemoteNameRequestStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::RemoteNameRequestStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeSetEventMask(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetEventMaskView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetEventMaskView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Event Mask");
-  DEBUG(id_, "   le_event_mask=0x{:x}", command_view.GetLeEventMask());
+  DEBUG(id_, "   le_event_mask=0x{:x}", command_view->GetLeEventMask());
 
-  le_controller_.SetLeEventMask(command_view.GetLeEventMask());
-  send_event_(bluetooth::hci::LeSetEventMaskCompleteBuilder::Create(kNumCommandPackets,
-                                                                    ErrorCode::SUCCESS));
+  le_controller_.SetLeEventMask(command_view->GetLeEventMask());
+  send_event_(
+          bluetooth::hci::LeSetEventMaskCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::LeRequestPeerSca(CommandView command) {
-  auto command_view = bluetooth::hci::LeRequestPeerScaView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeRequestPeerScaView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE Request Peer SCA");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
@@ -1559,34 +1542,33 @@ void DualModeController::LeRequestPeerSca(CommandView command) {
   // TODO
 
   if (le_controller_.HasLeAclConnection(connection_handle)) {
-    send_event_(bluetooth::hci::LeRequestPeerScaStatusBuilder::Create(ErrorCode::SUCCESS,
-                                                                      kNumCommandPackets));
-    send_event_(bluetooth::hci::LeRequestPeerScaCompleteBuilder::Create(
+    send_event_(
+            bluetooth::hci::LeRequestPeerScaStatusBuilder(ErrorCode::SUCCESS, kNumCommandPackets));
+    send_event_(bluetooth::hci::LeRequestPeerScaCompleteBuilder(
             ErrorCode::SUCCESS, connection_handle, bluetooth::hci::ClockAccuracy::PPM_500));
   } else {
-    send_event_(bluetooth::hci::LeRequestPeerScaStatusBuilder::Create(ErrorCode::UNKNOWN_CONNECTION,
-                                                                      kNumCommandPackets));
+    send_event_(bluetooth::hci::LeRequestPeerScaStatusBuilder(ErrorCode::UNKNOWN_CONNECTION,
+                                                              kNumCommandPackets));
   }
 }
 
 void DualModeController::LeSetHostFeatureV1(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetHostFeatureV1View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint8_t bit_number = static_cast<uint8_t>(command_view.GetBitNumber());
-  uint8_t bit_value = static_cast<uint8_t>(command_view.GetBitValue());
+  auto command_view = bluetooth::hci::LeSetHostFeatureV1View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint8_t bit_number = static_cast<uint8_t>(command_view->GetBitNumber());
+  uint8_t bit_value = static_cast<uint8_t>(command_view->GetBitValue());
 
   DEBUG(id_, "<< LE Set Host Feature");
   DEBUG(id_, "   bit_number={}", bit_number);
   DEBUG(id_, "   bit_value={}", bit_value);
 
   ErrorCode status = le_controller_.LeSetHostFeature(bit_number, bit_value);
-  send_event_(
-          bluetooth::hci::LeSetHostFeatureV1CompleteBuilder::Create(kNumCommandPackets, status));
+  send_event_(bluetooth::hci::LeSetHostFeatureV1CompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeReadBufferSizeV1(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadBufferSizeV1View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadBufferSizeV1View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Buffer Size V1");
 
@@ -1594,13 +1576,13 @@ void DualModeController::LeReadBufferSizeV1(CommandView command) {
   le_buffer_size.le_data_packet_length_ = properties_.le_acl_data_packet_length;
   le_buffer_size.total_num_le_packets_ = properties_.total_num_le_acl_data_packets;
 
-  send_event_(bluetooth::hci::LeReadBufferSizeV1CompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadBufferSizeV1CompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, le_buffer_size));
 }
 
 void DualModeController::LeReadBufferSizeV2(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadBufferSizeV2View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadBufferSizeV2View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Buffer Size V2");
 
@@ -1611,94 +1593,94 @@ void DualModeController::LeReadBufferSizeV2(CommandView command) {
   iso_buffer_size.le_data_packet_length_ = properties_.iso_data_packet_length;
   iso_buffer_size.total_num_le_packets_ = properties_.total_num_iso_data_packets;
 
-  send_event_(bluetooth::hci::LeReadBufferSizeV2CompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadBufferSizeV2CompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, le_buffer_size, iso_buffer_size));
 }
 
 void DualModeController::LeEnhancedReadTransmitPowerLevel(CommandView command) {
-  auto command_view = bluetooth::hci::LeEnhancedReadTransmitPowerLevelView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeEnhancedReadTransmitPowerLevelView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE Enhanced Read Transmit Power Level");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
-  DEBUG(id_, "   phy={}", command_view.GetPhy());
+  DEBUG(id_, "   phy={}", command_view->GetPhy());
 
   ErrorCode status = le_controller_.HasLeAclConnection(connection_handle)
                              ? ErrorCode::SUCCESS
                              : ErrorCode::UNKNOWN_CONNECTION;
 
-  send_event_(bluetooth::hci::LeEnhancedReadTransmitPowerLevelCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeEnhancedReadTransmitPowerLevelCompleteBuilder(
           kNumCommandPackets, status, connection_handle,
-          static_cast<bluetooth::hci::PhyWithCodedSpecified>(command_view.GetPhy()),
+          static_cast<bluetooth::hci::PhyWithCodedSpecified>(command_view->GetPhy()),
           kTransmitPowerLevel, kTransmitPowerLevel));
 }
 
 void DualModeController::LeReadRemoteTransmitPowerLevel(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadRemoteTransmitPowerLevelView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeReadRemoteTransmitPowerLevelView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE Read Remote Transmit Power Level");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
-  DEBUG(id_, "   phy={}", command_view.GetPhy());
+  DEBUG(id_, "   phy={}", command_view->GetPhy());
 
   auto status =
-          le_controller_.LeReadRemoteTransmitPowerLevel(connection_handle, command_view.GetPhy());
-  send_event_(bluetooth::hci::LeReadRemoteTransmitPowerLevelStatusBuilder::Create(
-          status, kNumCommandPackets));
+          le_controller_.LeReadRemoteTransmitPowerLevel(connection_handle, command_view->GetPhy());
+  send_event_(
+          bluetooth::hci::LeReadRemoteTransmitPowerLevelStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeSetTransmitPowerReportingEnable(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetTransmitPowerReportingEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeSetTransmitPowerReportingEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE Set Transmit Power Reporting Enable");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
-  DEBUG(id_, "   local_enable={}", command_view.GetLocalEnable());
-  DEBUG(id_, "   remote_enable={}", command_view.GetRemoteEnable());
+  DEBUG(id_, "   local_enable={}", command_view->GetLocalEnable());
+  DEBUG(id_, "   remote_enable={}", command_view->GetRemoteEnable());
 
   auto status = le_controller_.LeSetTransmitPowerReportingEnable(
-          connection_handle, command_view.GetLocalEnable(), command_view.GetRemoteEnable());
-  send_event_(bluetooth::hci::LeSetTransmitPowerReportingEnableCompleteBuilder::Create(
+          connection_handle, command_view->GetLocalEnable(), command_view->GetRemoteEnable());
+  send_event_(bluetooth::hci::LeSetTransmitPowerReportingEnableCompleteBuilder(
           kNumCommandPackets, status, connection_handle));
 }
 
 void DualModeController::LeSetDefaultSubrate(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetDefaultSubrateView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetDefaultSubrateView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Default Subrate");
 
   auto status = le_controller_.LeSetDefaultSubrate(
-          command_view.GetSubrateMin(), command_view.GetSubrateMax(), command_view.GetMaxLatency(),
-          command_view.GetContinuationNumber(), command_view.GetSupervisionTimeout());
-  send_event_(
-          bluetooth::hci::LeSetDefaultSubrateCompleteBuilder::Create(kNumCommandPackets, status));
+          command_view->GetSubrateMin(), command_view->GetSubrateMax(),
+          command_view->GetMaxLatency(), command_view->GetContinuationNumber(),
+          command_view->GetSupervisionTimeout());
+  send_event_(bluetooth::hci::LeSetDefaultSubrateCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSubrateRequest(CommandView command) {
-  auto command_view = bluetooth::hci::LeSubrateRequestView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSubrateRequestView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Subrate Request");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   auto status = le_controller_.LeSubrateRequest(
-          command_view.GetConnectionHandle(), command_view.GetSubrateMin(),
-          command_view.GetSubrateMax(), command_view.GetMaxLatency(),
-          command_view.GetContinuationNumber(), command_view.GetSupervisionTimeout());
-  send_event_(bluetooth::hci::LeSubrateRequestStatusBuilder::Create(status, kNumCommandPackets));
+          command_view->GetConnectionHandle(), command_view->GetSubrateMin(),
+          command_view->GetSubrateMax(), command_view->GetMaxLatency(),
+          command_view->GetContinuationNumber(), command_view->GetSupervisionTimeout());
+  send_event_(bluetooth::hci::LeSubrateRequestStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeCsReadLocalSupportedCapabilities(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsReadLocalSupportedCapabilitiesView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeCsReadLocalSupportedCapabilitiesView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE CS Read Local Supported Capabilities");
 
-  send_event_(bluetooth::hci::LeCsReadLocalSupportedCapabilitiesCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeCsReadLocalSupportedCapabilitiesCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS,
           properties_.cs_local_supported_capabilities.num_config_supported,
           properties_.cs_local_supported_capabilities.max_consecutive_procedures_supported,
@@ -1723,411 +1705,404 @@ void DualModeController::LeCsReadLocalSupportedCapabilities(CommandView command)
 }
 
 void DualModeController::LeCsReadRemoteSupportedCapabilities(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Read Remote Supported Capabilities");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = le_controller_.LeCsReadRemoteSupportedCapabilities(connection_handle);
-  send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesStatusBuilder::Create(
-          status, kNumCommandPackets));
+  send_event_(bluetooth::hci::LeCsReadRemoteSupportedCapabilitiesStatusBuilder(status,
+                                                                               kNumCommandPackets));
 }
 
 void DualModeController::LeCsWriteCachedRemoteSupportedCapabilities(CommandView command) {
   auto command_view =
-          bluetooth::hci::LeCsWriteCachedRemoteSupportedCapabilitiesView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+          bluetooth::hci::LeCsWriteCachedRemoteSupportedCapabilitiesView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Write Cached Remote Supported Capabilities");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = le_controller_.LeCsWriteCachedRemoteSupportedCapabilities(
-          connection_handle, command_view.GetNumConfigSupported(),
-          command_view.GetMaxConsecutiveProceduresSupported(),
-          command_view.GetNumAntennaeSupported(), command_view.GetMaxAntennaPathsSupported(),
-          command_view.GetRolesSupported(), command_view.GetModesSupported(),
-          command_view.GetRttCapability(), command_view.GetRttAaOnlyN(),
-          command_view.GetRttSoundingN(), command_view.GetRttRandomSequenceN(),
-          command_view.GetNadmSoundingCapability(), command_view.GetNadmRandomCapability(),
-          command_view.GetCsSyncPhysSupported(), command_view.GetSubfeaturesSupported(),
-          command_view.GetTIp1TimesSupported(), command_view.GetTIp2TimesSupported(),
-          command_view.GetTFcsTimesSupported(), command_view.GetTPmTimesSupported(),
-          command_view.GetTSwTimeSupported(), command_view.GetTxSnrCapability());
+          connection_handle, command_view->GetNumConfigSupported(),
+          command_view->GetMaxConsecutiveProceduresSupported(),
+          command_view->GetNumAntennaeSupported(), command_view->GetMaxAntennaPathsSupported(),
+          command_view->GetRolesSupported(), command_view->GetModesSupported(),
+          command_view->GetRttCapability(), command_view->GetRttAaOnlyN(),
+          command_view->GetRttSoundingN(), command_view->GetRttRandomSequenceN(),
+          command_view->GetNadmSoundingCapability(), command_view->GetNadmRandomCapability(),
+          command_view->GetCsSyncPhysSupported(), command_view->GetSubfeaturesSupported(),
+          command_view->GetTIp1TimesSupported(), command_view->GetTIp2TimesSupported(),
+          command_view->GetTFcsTimesSupported(), command_view->GetTPmTimesSupported(),
+          command_view->GetTSwTimeSupported(), command_view->GetTxSnrCapability());
 
-  send_event_(bluetooth::hci::LeCsWriteCachedRemoteSupportedCapabilitiesCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeCsWriteCachedRemoteSupportedCapabilitiesCompleteBuilder(
           kNumCommandPackets, status, connection_handle));
 }
 
 void DualModeController::LeCsSetDefaultSettings(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsSetDefaultSettingsView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeCsSetDefaultSettingsView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Default Settings");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = le_controller_.LeCsSetDefaultSettings(
-          connection_handle, command_view.GetRoleEnable(),
-          static_cast<uint8_t>(command_view.GetCsSyncAntennaSelection()),
-          command_view.GetMaxTxPower());
-  send_event_(bluetooth::hci::LeCsSetDefaultSettingsCompleteBuilder::Create(
-          kNumCommandPackets, status, connection_handle));
+          connection_handle, command_view->GetRoleEnable(),
+          static_cast<uint8_t>(command_view->GetCsSyncAntennaSelection()),
+          command_view->GetMaxTxPower());
+  send_event_(bluetooth::hci::LeCsSetDefaultSettingsCompleteBuilder(kNumCommandPackets, status,
+                                                                    connection_handle));
 }
 
 void DualModeController::LeCsReadRemoteFaeTable(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsReadRemoteFaeTableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeCsReadRemoteFaeTableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Read Remote Fae Table");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = le_controller_.LeCsReadRemoteFaeTable(connection_handle);
-  send_event_(
-          bluetooth::hci::LeCsReadRemoteFaeTableStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::LeCsReadRemoteFaeTableStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeCsWriteCachedRemoteFaeTable(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsWriteCachedRemoteFaeTableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeCsWriteCachedRemoteFaeTableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Write Cached Remote Fae Table");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = le_controller_.LeCsWriteCachedRemoteFaeTable(connection_handle,
-                                                             command_view.GetRemoteFaeTable());
-  send_event_(bluetooth::hci::LeCsWriteCachedRemoteFaeTableCompleteBuilder::Create(
+                                                             command_view->GetRemoteFaeTable());
+  send_event_(bluetooth::hci::LeCsWriteCachedRemoteFaeTableCompleteBuilder(
           kNumCommandPackets, status, connection_handle));
 }
 
 void DualModeController::LeCsCreateConfig(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsCreateConfigView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeCsCreateConfigView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Create Config");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = le_controller_.LeCsCreateConfig(
-          connection_handle, command_view.GetConfigId(), command_view.GetCreateContext(),
-          command_view.GetMainModeType(), command_view.GetSubModeType(),
-          command_view.GetMinMainModeSteps(), command_view.GetMaxMainModeSteps(),
-          command_view.GetMainModeRepetition(), command_view.GetMode0Steps(),
-          command_view.GetRole(), command_view.GetRttType(), command_view.GetCsSyncPhy(),
-          command_view.GetChannelMap(), command_view.GetChannelMapRepetition(),
-          command_view.GetChannelSelectionType(), command_view.GetCh3CShape(),
-          command_view.GetCh3CJump(), command_view.GetReserved());
-  send_event_(bluetooth::hci::LeCsCreateConfigStatusBuilder::Create(status, kNumCommandPackets));
+          connection_handle, command_view->GetConfigId(), command_view->GetCreateContext(),
+          command_view->GetMainModeType(), command_view->GetSubModeType(),
+          command_view->GetMinMainModeSteps(), command_view->GetMaxMainModeSteps(),
+          command_view->GetMainModeRepetition(), command_view->GetMode0Steps(),
+          command_view->GetRole(), command_view->GetRttType(), command_view->GetCsSyncPhy(),
+          command_view->GetChannelMap(), command_view->GetChannelMapRepetition(),
+          command_view->GetChannelSelectionType(), command_view->GetCh3cShape(),
+          command_view->GetCh3cJump(), command_view->GetReserved());
+  send_event_(bluetooth::hci::LeCsCreateConfigStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeCsRemoveConfig(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsRemoveConfigView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeCsRemoveConfigView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Remove Config");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
-  auto status = le_controller_.LeCsRemoveConfig(connection_handle, command_view.GetConfigId());
-  send_event_(bluetooth::hci::LeCsRemoveConfigStatusBuilder::Create(status, kNumCommandPackets));
+  auto status = le_controller_.LeCsRemoveConfig(connection_handle, command_view->GetConfigId());
+  send_event_(bluetooth::hci::LeCsRemoveConfigStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeCsSetChannelClassification(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsSetChannelClassificationView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeCsSetChannelClassificationView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE CS Set Channel Classification");
 
   auto status =
-          le_controller_.LeCsSetChannelClassification(command_view.GetChannelClassification());
-  send_event_(bluetooth::hci::LeCsSetChannelClassificationCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          le_controller_.LeCsSetChannelClassification(command_view->GetChannelClassification());
+  send_event_(
+          bluetooth::hci::LeCsSetChannelClassificationCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeCsSecurityEnable(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsSecurityEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeCsSecurityEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Security Enable");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = le_controller_.LeCsSecurityEnable(connection_handle);
-  send_event_(bluetooth::hci::LeCsSecurityEnableStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::LeCsSecurityEnableStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeCsSetProcedureParameters(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsSetProcedureParametersView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeCsSetProcedureParametersView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Set Procedure Parameters");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
   auto status = le_controller_.LeCsSetProcedureParameters(
-          connection_handle, command_view.GetConfigId(), command_view.GetMaxProcedureLen(),
-          command_view.GetMinProcedureInterval(), command_view.GetMaxProcedureInterval(),
-          command_view.GetMaxProcedureCount(), command_view.GetMinSubeventLen(),
-          command_view.GetMaxSubeventLen(), command_view.GetToneAntennaConfigSelection(),
-          command_view.GetPhy(), command_view.GetTxPowerDelta(),
-          command_view.GetPreferredPeerAntenna(), command_view.GetSnrControlInitiator(),
-          command_view.GetSnrControlReflector());
-  send_event_(bluetooth::hci::LeCsSetProcedureParametersCompleteBuilder::Create(
-          kNumCommandPackets, status, connection_handle));
+          connection_handle, command_view->GetConfigId(), command_view->GetMaxProcedureLen(),
+          command_view->GetMinProcedureInterval(), command_view->GetMaxProcedureInterval(),
+          command_view->GetMaxProcedureCount(), command_view->GetMinSubeventLen(),
+          command_view->GetMaxSubeventLen(), command_view->GetToneAntennaConfigSelection(),
+          command_view->GetPhy(), command_view->GetTxPowerDelta(),
+          command_view->GetPreferredPeerAntenna(), command_view->GetSnrControlInitiator(),
+          command_view->GetSnrControlReflector());
+  send_event_(bluetooth::hci::LeCsSetProcedureParametersCompleteBuilder(kNumCommandPackets, status,
+                                                                        connection_handle));
 }
 
 void DualModeController::LeCsProcedureEnable(CommandView command) {
-  auto command_view = bluetooth::hci::LeCsProcedureEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeCsProcedureEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE CS Procedure Enable");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
 
-  auto status = le_controller_.LeCsProcedureEnable(connection_handle, command_view.GetConfigId(),
-                                                   command_view.GetProcedureEnable());
-  send_event_(bluetooth::hci::LeCsProcedureEnableStatusBuilder::Create(status, kNumCommandPackets));
+  auto status = le_controller_.LeCsProcedureEnable(connection_handle, command_view->GetConfigId(),
+                                                   command_view->GetProcedureEnable());
+  send_event_(bluetooth::hci::LeCsProcedureEnableStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeSetAddressResolutionEnable(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetAddressResolutionEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetAddressResolutionEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Address Resolution Enable");
   DEBUG(id_, "   address_resolution_enable={}",
-        command_view.GetAddressResolutionEnable() == bluetooth::hci::Enable::ENABLED);
+        command_view->GetAddressResolutionEnable() == bluetooth::hci::Enable::ENABLED);
 
   ErrorCode status = le_controller_.LeSetAddressResolutionEnable(
-          command_view.GetAddressResolutionEnable() == bluetooth::hci::Enable::ENABLED);
-  send_event_(bluetooth::hci::LeSetAddressResolutionEnableCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetAddressResolutionEnable() == bluetooth::hci::Enable::ENABLED);
+  send_event_(
+          bluetooth::hci::LeSetAddressResolutionEnableCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetResolvablePrivateAddressTimeout(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetResolvablePrivateAddressTimeoutView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetResolvablePrivateAddressTimeoutView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Resolvable Private Address Timeout");
 
   ErrorCode status =
-          le_controller_.LeSetResolvablePrivateAddressTimeout(command_view.GetRpaTimeout());
-  send_event_(bluetooth::hci::LeSetResolvablePrivateAddressTimeoutCompleteBuilder::Create(
+          le_controller_.LeSetResolvablePrivateAddressTimeout(command_view->GetRpaTimeout());
+  send_event_(bluetooth::hci::LeSetResolvablePrivateAddressTimeoutCompleteBuilder(
           kNumCommandPackets, status));
 }
 
 void DualModeController::LeReadLocalSupportedFeaturesPage0(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadLocalSupportedFeaturesPage0View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadLocalSupportedFeaturesPage0View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Local Supported Features Page 0");
 
   uint64_t le_features = le_controller_.GetLeSupportedFeatures();
-  send_event_(bluetooth::hci::LeReadLocalSupportedFeaturesPage0CompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadLocalSupportedFeaturesPage0CompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, le_features));
 }
 
 void DualModeController::LeSetRandomAddress(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetRandomAddressView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetRandomAddressView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Random Address");
-  DEBUG(id_, "   random_address={}", command_view.GetRandomAddress());
+  DEBUG(id_, "   random_address={}", command_view->GetRandomAddress());
 
-  ErrorCode status = le_controller_.LeSetRandomAddress(command_view.GetRandomAddress());
-  send_event_(
-          bluetooth::hci::LeSetRandomAddressCompleteBuilder::Create(kNumCommandPackets, status));
+  ErrorCode status = le_controller_.LeSetRandomAddress(command_view->GetRandomAddress());
+  send_event_(bluetooth::hci::LeSetRandomAddressCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetAdvertisingParameters(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetAdvertisingParametersView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetAdvertisingParametersView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Advertising Parameters");
 
   ErrorCode status = le_controller_.LeSetAdvertisingParameters(
-          command_view.GetAdvertisingIntervalMin(), command_view.GetAdvertisingIntervalMax(),
-          command_view.GetAdvertisingType(), command_view.GetOwnAddressType(),
-          command_view.GetPeerAddressType(), command_view.GetPeerAddress(),
-          command_view.GetAdvertisingChannelMap(), command_view.GetAdvertisingFilterPolicy());
-  send_event_(bluetooth::hci::LeSetAdvertisingParametersCompleteBuilder::Create(kNumCommandPackets,
-                                                                                status));
+          command_view->GetAdvertisingIntervalMin(), command_view->GetAdvertisingIntervalMax(),
+          command_view->GetAdvertisingType(), command_view->GetOwnAddressType(),
+          command_view->GetPeerAddressType(), command_view->GetPeerAddress(),
+          command_view->GetAdvertisingChannelMap(), command_view->GetAdvertisingFilterPolicy());
+  send_event_(
+          bluetooth::hci::LeSetAdvertisingParametersCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeReadAdvertisingPhysicalChannelTxPower(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadAdvertisingPhysicalChannelTxPowerView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadAdvertisingPhysicalChannelTxPowerView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Physical Channel Tx Power");
 
-  send_event_(bluetooth::hci::LeReadAdvertisingPhysicalChannelTxPowerCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadAdvertisingPhysicalChannelTxPowerCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS,
           properties_.le_advertising_physical_channel_tx_power));
 }
 
 void DualModeController::LeSetAdvertisingData(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetAdvertisingDataView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetAdvertisingDataView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Advertising Data");
 
-  ErrorCode status = le_controller_.LeSetAdvertisingData(command_view.GetAdvertisingData());
-  send_event_(
-          bluetooth::hci::LeSetAdvertisingDataCompleteBuilder::Create(kNumCommandPackets, status));
+  ErrorCode status = le_controller_.LeSetAdvertisingData(command_view->GetAdvertisingData());
+  send_event_(bluetooth::hci::LeSetAdvertisingDataCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetScanResponseData(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetScanResponseDataView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetScanResponseDataView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Scan Response Data");
 
-  ErrorCode status = le_controller_.LeSetScanResponseData(command_view.GetAdvertisingData());
-  send_event_(
-          bluetooth::hci::LeSetScanResponseDataCompleteBuilder::Create(kNumCommandPackets, status));
+  ErrorCode status = le_controller_.LeSetScanResponseData(command_view->GetAdvertisingData());
+  send_event_(bluetooth::hci::LeSetScanResponseDataCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetAdvertisingEnable(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetAdvertisingEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetAdvertisingEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Advertising Enable");
   DEBUG(id_, "   advertising_enable={}",
-        command_view.GetAdvertisingEnable() == bluetooth::hci::Enable::ENABLED);
+        command_view->GetAdvertisingEnable() == bluetooth::hci::Enable::ENABLED);
 
-  ErrorCode status = le_controller_.LeSetAdvertisingEnable(command_view.GetAdvertisingEnable() ==
+  ErrorCode status = le_controller_.LeSetAdvertisingEnable(command_view->GetAdvertisingEnable() ==
                                                            bluetooth::hci::Enable::ENABLED);
-  send_event_(bluetooth::hci::LeSetAdvertisingEnableCompleteBuilder::Create(kNumCommandPackets,
-                                                                            status));
+  send_event_(bluetooth::hci::LeSetAdvertisingEnableCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetScanParameters(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetScanParametersView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetScanParametersView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Scan Parameters");
 
   ErrorCode status = le_controller_.LeSetScanParameters(
-          command_view.GetLeScanType(), command_view.GetLeScanInterval(),
-          command_view.GetLeScanWindow(), command_view.GetOwnAddressType(),
-          command_view.GetScanningFilterPolicy());
-  send_event_(
-          bluetooth::hci::LeSetScanParametersCompleteBuilder::Create(kNumCommandPackets, status));
+          command_view->GetLeScanType(), command_view->GetLeScanInterval(),
+          command_view->GetLeScanWindow(), command_view->GetOwnAddressType(),
+          command_view->GetScanningFilterPolicy());
+  send_event_(bluetooth::hci::LeSetScanParametersCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetScanEnable(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetScanEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetScanEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Scan Enable");
   DEBUG(id_, "   scan_enable={}",
-        command_view.GetLeScanEnable() == bluetooth::hci::Enable::ENABLED);
+        command_view->GetLeScanEnable() == bluetooth::hci::Enable::ENABLED);
 
   ErrorCode status = le_controller_.LeSetScanEnable(
-          command_view.GetLeScanEnable() == bluetooth::hci::Enable::ENABLED,
-          command_view.GetFilterDuplicates() == bluetooth::hci::Enable::ENABLED);
-  send_event_(bluetooth::hci::LeSetScanEnableCompleteBuilder::Create(kNumCommandPackets, status));
+          command_view->GetLeScanEnable() == bluetooth::hci::Enable::ENABLED,
+          command_view->GetFilterDuplicates() == bluetooth::hci::Enable::ENABLED);
+  send_event_(bluetooth::hci::LeSetScanEnableCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeCreateConnection(CommandView command) {
-  auto command_view = bluetooth::hci::LeCreateConnectionView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeCreateConnectionView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Create Connection");
-  DEBUG(id_, "   peer_address={}", command_view.GetPeerAddress());
+  DEBUG(id_, "   peer_address={}", command_view->GetPeerAddress());
   DEBUG(id_, "   peer_address_type={}",
-        bluetooth::hci::AddressTypeText(command_view.GetPeerAddressType()));
+        bluetooth::hci::AddressTypeToString(command_view->GetPeerAddressType()));
   DEBUG(id_, "   own_address_type={}",
-        bluetooth::hci::OwnAddressTypeText(command_view.GetOwnAddressType()));
+        bluetooth::hci::OwnAddressTypeToString(command_view->GetOwnAddressType()));
   DEBUG(id_, "   initiator_filter_policy={}",
-        bluetooth::hci::InitiatorFilterPolicyText(command_view.GetInitiatorFilterPolicy()));
+        bluetooth::hci::InitiatorFilterPolicyToString(command_view->GetInitiatorFilterPolicy()));
 
   ErrorCode status = le_controller_.LeCreateConnection(
-          command_view.GetLeScanInterval(), command_view.GetLeScanWindow(),
-          command_view.GetInitiatorFilterPolicy(),
+          command_view->GetLeScanInterval(), command_view->GetLeScanWindow(),
+          command_view->GetInitiatorFilterPolicy(),
           AddressWithType{
-                  command_view.GetPeerAddress(),
-                  command_view.GetPeerAddressType(),
+                  command_view->GetPeerAddress(),
+                  command_view->GetPeerAddressType(),
           },
-          command_view.GetOwnAddressType(), command_view.GetConnectionIntervalMin(),
-          command_view.GetConnectionIntervalMax(), command_view.GetMaxLatency(),
-          command_view.GetSupervisionTimeout(), command_view.GetMinCeLength(),
-          command_view.GetMaxCeLength());
-  send_event_(bluetooth::hci::LeCreateConnectionStatusBuilder::Create(status, kNumCommandPackets));
+          command_view->GetOwnAddressType(), command_view->GetConnectionIntervalMin(),
+          command_view->GetConnectionIntervalMax(), command_view->GetMaxLatency(),
+          command_view->GetSupervisionTimeout(), command_view->GetMinCeLength(),
+          command_view->GetMaxCeLength());
+  send_event_(bluetooth::hci::LeCreateConnectionStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeCreateConnectionCancel(CommandView command) {
-  auto command_view = bluetooth::hci::LeCreateConnectionCancelView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeCreateConnectionCancelView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Create Connection Cancel");
 
   ErrorCode status = le_controller_.LeCreateConnectionCancel();
-  send_event_(bluetooth::hci::LeCreateConnectionCancelCompleteBuilder::Create(kNumCommandPackets,
-                                                                              status));
+  send_event_(bluetooth::hci::LeCreateConnectionCancelCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeConnectionUpdate(CommandView command) {
-  auto command_view = bluetooth::hci::LeConnectionUpdateView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeConnectionUpdateView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Connection Update");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   ErrorCode status = le_controller_.LeConnectionUpdate(
-          command_view.GetConnectionHandle(), command_view.GetConnectionIntervalMin(),
-          command_view.GetConnectionIntervalMax(), command_view.GetMaxLatency(),
-          command_view.GetSupervisionTimeout());
+          command_view->GetConnectionHandle(), command_view->GetConnectionIntervalMin(),
+          command_view->GetConnectionIntervalMax(), command_view->GetMaxLatency(),
+          command_view->GetSupervisionTimeout());
 
-  send_event_(bluetooth::hci::LeConnectionUpdateStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::LeConnectionUpdateStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::CreateConnection(CommandView command) {
-  auto command_view = bluetooth::hci::CreateConnectionView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  Address bd_addr = command_view.GetBdAddr();
-  uint16_t packet_type = command_view.GetPacketType();
-  uint8_t page_scan_mode = static_cast<uint8_t>(command_view.GetPageScanRepetitionMode());
+  auto command_view = bluetooth::hci::CreateConnectionView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  Address bd_addr = command_view->GetBdAddr();
+  uint16_t packet_type = command_view->GetPacketType();
+  uint8_t page_scan_mode = static_cast<uint8_t>(command_view->GetPageScanRepetitionMode());
   uint16_t clock_offset =
-          (command_view.GetClockOffsetValid() == bluetooth::hci::ClockOffsetValid::VALID
-                   ? command_view.GetClockOffset()
+          (command_view->GetClockOffsetValid() == bluetooth::hci::ClockOffsetValid::VALID
+                   ? command_view->GetClockOffset()
                    : 0);
-  uint8_t allow_role_switch = static_cast<uint8_t>(command_view.GetAllowRoleSwitch());
+  uint8_t allow_role_switch = static_cast<uint8_t>(command_view->GetAllowRoleSwitch());
 
   DEBUG(id_, "<< Create Connection");
   DEBUG(id_, "   bd_addr={}", bd_addr);
   DEBUG(id_, "   allow_role_switch={}",
-        command_view.GetAllowRoleSwitch() ==
+        command_view->GetAllowRoleSwitch() ==
                 bluetooth::hci::CreateConnectionRoleSwitch::ALLOW_ROLE_SWITCH);
 
   auto status = bredr_controller_.CreateConnection(bd_addr, packet_type, page_scan_mode,
                                                    clock_offset, allow_role_switch);
 
-  send_event_(bluetooth::hci::CreateConnectionStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::CreateConnectionStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::CreateConnectionCancel(CommandView command) {
-  auto command_view = bluetooth::hci::CreateConnectionCancelView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  Address address = command_view.GetBdAddr();
+  auto command_view = bluetooth::hci::CreateConnectionCancelView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  Address address = command_view->GetBdAddr();
 
   DEBUG(id_, "<< Create Connection Cancel");
   DEBUG(id_, "   bd_addr={}", address);
 
   auto status = bredr_controller_.CreateConnectionCancel(address);
 
-  send_event_(bluetooth::hci::CreateConnectionCancelCompleteBuilder::Create(kNumCommandPackets,
-                                                                            status, address));
+  send_event_(bluetooth::hci::CreateConnectionCancelCompleteBuilder(kNumCommandPackets, status,
+                                                                    address));
 }
 
 void DualModeController::Disconnect(CommandView command) {
-  auto command_view = bluetooth::hci::DisconnectView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
-  ErrorCode reason = ErrorCode(command_view.GetReason());
+  auto command_view = bluetooth::hci::DisconnectView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
+  ErrorCode reason = ErrorCode(command_view->GetReason());
 
   DEBUG(id_, "<< Disconnect");
   DEBUG(id_, "   connection_handle=0x{:x}", connection_handle);
@@ -2142,118 +2117,116 @@ void DualModeController::Disconnect(CommandView command) {
                         ? le_controller_.Disconnect(connection_handle, reason)
                         : ErrorCode::UNKNOWN_CONNECTION;
 
-  send_event_(bluetooth::hci::DisconnectStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::DisconnectStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeReadFilterAcceptListSize(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadFilterAcceptListSizeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadFilterAcceptListSizeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Filter Accept List Size");
 
-  send_event_(bluetooth::hci::LeReadFilterAcceptListSizeCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadFilterAcceptListSizeCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.le_filter_accept_list_size));
 }
 
 void DualModeController::LeClearFilterAcceptList(CommandView command) {
-  auto command_view = bluetooth::hci::LeClearFilterAcceptListView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeClearFilterAcceptListView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Clear Filter Accept List");
 
   ErrorCode status = le_controller_.LeClearFilterAcceptList();
-  send_event_(bluetooth::hci::LeClearFilterAcceptListCompleteBuilder::Create(kNumCommandPackets,
-                                                                             status));
+  send_event_(bluetooth::hci::LeClearFilterAcceptListCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeAddDeviceToFilterAcceptList(CommandView command) {
-  auto command_view = bluetooth::hci::LeAddDeviceToFilterAcceptListView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeAddDeviceToFilterAcceptListView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Add Device To Filter Accept List");
-  DEBUG(id_, "   address={}", command_view.GetAddress());
+  DEBUG(id_, "   address={}", command_view->GetAddress());
   DEBUG(id_, "   address_type={}",
-        bluetooth::hci::FilterAcceptListAddressTypeText(command_view.GetAddressType()));
+        bluetooth::hci::FilterAcceptListAddressTypeToString(command_view->GetAddressType()));
 
-  ErrorCode status = le_controller_.LeAddDeviceToFilterAcceptList(command_view.GetAddressType(),
-                                                                  command_view.GetAddress());
-  send_event_(bluetooth::hci::LeAddDeviceToFilterAcceptListCompleteBuilder::Create(
-          kNumCommandPackets, status));
+  ErrorCode status = le_controller_.LeAddDeviceToFilterAcceptList(command_view->GetAddressType(),
+                                                                  command_view->GetAddress());
+  send_event_(
+          bluetooth::hci::LeAddDeviceToFilterAcceptListCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeRemoveDeviceFromFilterAcceptList(CommandView command) {
-  auto command_view = bluetooth::hci::LeRemoveDeviceFromFilterAcceptListView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeRemoveDeviceFromFilterAcceptListView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Remove Device From Filter Accept List");
-  DEBUG(id_, "   address={}", command_view.GetAddress());
+  DEBUG(id_, "   address={}", command_view->GetAddress());
   DEBUG(id_, "   address_type={}",
-        bluetooth::hci::FilterAcceptListAddressTypeText(command_view.GetAddressType()));
+        bluetooth::hci::FilterAcceptListAddressTypeToString(command_view->GetAddressType()));
 
   ErrorCode status = le_controller_.LeRemoveDeviceFromFilterAcceptList(
-          command_view.GetAddressType(), command_view.GetAddress());
-  send_event_(bluetooth::hci::LeRemoveDeviceFromFilterAcceptListCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetAddressType(), command_view->GetAddress());
+  send_event_(bluetooth::hci::LeRemoveDeviceFromFilterAcceptListCompleteBuilder(kNumCommandPackets,
+                                                                                status));
 }
 
 void DualModeController::LeClearResolvingList(CommandView command) {
-  auto command_view = bluetooth::hci::LeClearResolvingListView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeClearResolvingListView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Clear Resolving List");
 
   ErrorCode status = le_controller_.LeClearResolvingList();
-  send_event_(
-          bluetooth::hci::LeClearResolvingListCompleteBuilder::Create(kNumCommandPackets, status));
+  send_event_(bluetooth::hci::LeClearResolvingListCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeReadResolvingListSize(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadResolvingListSizeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadResolvingListSizeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Resolving List Size");
 
-  send_event_(bluetooth::hci::LeReadResolvingListSizeCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadResolvingListSizeCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.le_resolving_list_size));
 }
 
 void DualModeController::LeReadPeerResolvableAddress(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadPeerResolvableAddressView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadPeerResolvableAddressView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Peer Resolvable Address");
-  DEBUG(id_, "   peer_identity_address={}", command_view.GetPeerIdentityAddress());
+  DEBUG(id_, "   peer_identity_address={}", command_view->GetPeerIdentityAddress());
   DEBUG(id_, "   peer_identity_address_type={}",
-        bluetooth::hci::PeerAddressTypeText(command_view.GetPeerIdentityAddressType()));
+        bluetooth::hci::PeerAddressTypeToString(command_view->GetPeerIdentityAddressType()));
 
   Address peer_resolvable_address;
   ErrorCode status = le_controller_.LeReadPeerResolvableAddress(
-          command_view.GetPeerIdentityAddressType(), command_view.GetPeerIdentityAddress(),
+          command_view->GetPeerIdentityAddressType(), command_view->GetPeerIdentityAddress(),
           &peer_resolvable_address);
-  send_event_(bluetooth::hci::LeReadPeerResolvableAddressCompleteBuilder::Create(
-          kNumCommandPackets, status, peer_resolvable_address));
+  send_event_(bluetooth::hci::LeReadPeerResolvableAddressCompleteBuilder(kNumCommandPackets, status,
+                                                                         peer_resolvable_address));
 }
 
 void DualModeController::LeReadLocalResolvableAddress(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadLocalResolvableAddressView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadLocalResolvableAddressView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Local Resolvable Address");
-  DEBUG(id_, "   peer_identity_address={}", command_view.GetPeerIdentityAddress());
+  DEBUG(id_, "   peer_identity_address={}", command_view->GetPeerIdentityAddress());
   DEBUG(id_, "   peer_identity_address_type={}",
-        bluetooth::hci::PeerAddressTypeText(command_view.GetPeerIdentityAddressType()));
+        bluetooth::hci::PeerAddressTypeToString(command_view->GetPeerIdentityAddressType()));
 
   Address local_resolvable_address;
   ErrorCode status = le_controller_.LeReadLocalResolvableAddress(
-          command_view.GetPeerIdentityAddressType(), command_view.GetPeerIdentityAddress(),
+          command_view->GetPeerIdentityAddressType(), command_view->GetPeerIdentityAddress(),
           &local_resolvable_address);
-  send_event_(bluetooth::hci::LeReadLocalResolvableAddressCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadLocalResolvableAddressCompleteBuilder(
           kNumCommandPackets, status, local_resolvable_address));
 }
 
 void DualModeController::LeReadMaximumDataLength(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadMaximumDataLengthView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadMaximumDataLengthView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Maximum Data Length");
 
@@ -2262,84 +2235,85 @@ void DualModeController::LeReadMaximumDataLength(CommandView command) {
   data_length.supported_max_rx_time_ = kLeMaximumDataTime;
   data_length.supported_max_tx_octets_ = kLeMaximumDataLength + 10;
   data_length.supported_max_tx_time_ = kLeMaximumDataTime + 10;
-  send_event_(bluetooth::hci::LeReadMaximumDataLengthCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadMaximumDataLengthCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, data_length));
 }
 
 void DualModeController::LeReadPhy(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadPhyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t connection_handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeReadPhyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t connection_handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE Read Phy");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   bluetooth::hci::PhyType tx_phy{};
   bluetooth::hci::PhyType rx_phy{};
   ErrorCode status = le_controller_.LeReadPhy(connection_handle, &tx_phy, &rx_phy);
-  send_event_(bluetooth::hci::LeReadPhyCompleteBuilder::Create(kNumCommandPackets, status,
-                                                               connection_handle, tx_phy, rx_phy));
+  send_event_(bluetooth::hci::LeReadPhyCompleteBuilder(kNumCommandPackets, status,
+                                                       connection_handle, tx_phy, rx_phy));
 }
 
 void DualModeController::LeSetDefaultPhy(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetDefaultPhyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetDefaultPhyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Default Phy");
 
   ErrorCode status =
-          le_controller_.LeSetDefaultPhy(command_view.GetAllPhysNoTransmitPreference(),
-                                         command_view.GetAllPhysNoReceivePreference(),
-                                         command_view.GetTxPhys(), command_view.GetRxPhys());
-  send_event_(bluetooth::hci::LeSetDefaultPhyCompleteBuilder::Create(kNumCommandPackets, status));
+          le_controller_.LeSetDefaultPhy(command_view->GetAllPhysNoTransmitPreference(),
+                                         command_view->GetAllPhysNoReceivePreference(),
+                                         command_view->GetTxPhys(), command_view->GetRxPhys());
+  send_event_(bluetooth::hci::LeSetDefaultPhyCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetPhy(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetPhyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetPhyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Phy");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   ErrorCode status = le_controller_.LeSetPhy(
-          command_view.GetConnectionHandle(), command_view.GetAllPhysNoTransmitPreference(),
-          command_view.GetAllPhysNoReceivePreference(), command_view.GetTxPhys(),
-          command_view.GetRxPhys(), command_view.GetPhyOptions());
-  send_event_(bluetooth::hci::LeSetPhyStatusBuilder::Create(status, kNumCommandPackets));
+          command_view->GetConnectionHandle(), command_view->GetAllPhysNoTransmitPreference(),
+          command_view->GetAllPhysNoReceivePreference(), command_view->GetTxPhys(),
+          command_view->GetRxPhys(), command_view->GetPhyOptions());
+  send_event_(bluetooth::hci::LeSetPhyStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeSetDataLength(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetDataLengthView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetDataLengthView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Data Length");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
-  ErrorCode status = le_controller_.LeSetDataLength(
-          command_view.GetConnectionHandle(), command_view.GetTxOctets(), command_view.GetTxTime());
-  send_event_(bluetooth::hci::LeSetDataLengthCompleteBuilder::Create(
-          kNumCommandPackets, status, command_view.GetConnectionHandle()));
+  ErrorCode status =
+          le_controller_.LeSetDataLength(command_view->GetConnectionHandle(),
+                                         command_view->GetTxOctets(), command_view->GetTxTime());
+  send_event_(bluetooth::hci::LeSetDataLengthCompleteBuilder(kNumCommandPackets, status,
+                                                             command_view->GetConnectionHandle()));
 }
 
 void DualModeController::LeReadSuggestedDefaultDataLength(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadSuggestedDefaultDataLengthView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadSuggestedDefaultDataLengthView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Suggested Default Data Length");
 
-  send_event_(bluetooth::hci::LeReadSuggestedDefaultDataLengthCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadSuggestedDefaultDataLengthCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, le_controller_.GetLeSuggestedMaxTxOctets(),
           le_controller_.GetLeSuggestedMaxTxTime()));
 }
 
 void DualModeController::LeWriteSuggestedDefaultDataLength(CommandView command) {
-  auto command_view = bluetooth::hci::LeWriteSuggestedDefaultDataLengthView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeWriteSuggestedDefaultDataLengthView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Write Suggested Default Data Length");
 
-  uint16_t max_tx_octets = command_view.GetTxOctets();
-  uint16_t max_tx_time = command_view.GetTxTime();
+  uint16_t max_tx_octets = command_view->GetTxOctets();
+  uint16_t max_tx_time = command_view->GetTxTime();
   ErrorCode status = ErrorCode::SUCCESS;
   if (max_tx_octets > 0xFB || max_tx_octets < 0x1B || max_tx_time < 0x148 || max_tx_time > 0x4290) {
     status = ErrorCode::INVALID_HCI_COMMAND_PARAMETERS;
@@ -2348,8 +2322,8 @@ void DualModeController::LeWriteSuggestedDefaultDataLength(CommandView command) 
     le_controller_.SetLeSuggestedMaxTxTime(max_tx_time);
   }
 
-  send_event_(bluetooth::hci::LeWriteSuggestedDefaultDataLengthCompleteBuilder::Create(
-          kNumCommandPackets, status));
+  send_event_(bluetooth::hci::LeWriteSuggestedDefaultDataLengthCompleteBuilder(kNumCommandPackets,
+                                                                               status));
 }
 
 static ErrorCode generateP256Key(std::array<uint8_t, 32>& key_x_coordinate,
@@ -2417,295 +2391,295 @@ static ErrorCode generateP256Key(std::array<uint8_t, 32>& key_x_coordinate,
 }
 
 void DualModeController::LeReadLocalP256PublicKey(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadLocalP256PublicKeyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadLocalP256PublicKeyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Local P-256 Public Key");
 
-  send_event_(bluetooth::hci::LeReadLocalP256PublicKeyStatusBuilder::Create(ErrorCode::SUCCESS,
-                                                                            kNumCommandPackets));
+  send_event_(bluetooth::hci::LeReadLocalP256PublicKeyStatusBuilder(ErrorCode::SUCCESS,
+                                                                    kNumCommandPackets));
 
   std::array<uint8_t, 32> key_x_coordinate = {};
   std::array<uint8_t, 32> key_y_coordinate = {};
   ErrorCode status = generateP256Key(key_x_coordinate, key_y_coordinate);
 
-  send_event_(bluetooth::hci::LeReadLocalP256PublicKeyCompleteBuilder::Create(
-          status, key_x_coordinate, key_y_coordinate));
+  send_event_(bluetooth::hci::LeReadLocalP256PublicKeyCompleteBuilder(status, key_x_coordinate,
+                                                                      key_y_coordinate));
 }
 
 void DualModeController::LeAddDeviceToResolvingList(CommandView command) {
-  auto command_view = bluetooth::hci::LeAddDeviceToResolvingListView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeAddDeviceToResolvingListView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Add Device to Resolving List");
-  DEBUG(id_, "   peer_identity_address={}", command_view.GetPeerIdentityAddress());
+  DEBUG(id_, "   peer_identity_address={}", command_view->GetPeerIdentityAddress());
   DEBUG(id_, "   peer_identity_address_type={}",
-        bluetooth::hci::PeerAddressTypeText(command_view.GetPeerIdentityAddressType()));
+        bluetooth::hci::PeerAddressTypeToString(command_view->GetPeerIdentityAddressType()));
 
   ErrorCode status = le_controller_.LeAddDeviceToResolvingList(
-          command_view.GetPeerIdentityAddressType(), command_view.GetPeerIdentityAddress(),
-          command_view.GetPeerIrk(), command_view.GetLocalIrk());
-  send_event_(bluetooth::hci::LeAddDeviceToResolvingListCompleteBuilder::Create(kNumCommandPackets,
-                                                                                status));
+          command_view->GetPeerIdentityAddressType(), command_view->GetPeerIdentityAddress(),
+          command_view->GetPeerIrk(), command_view->GetLocalIrk());
+  send_event_(
+          bluetooth::hci::LeAddDeviceToResolvingListCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeRemoveDeviceFromResolvingList(CommandView command) {
-  auto command_view = bluetooth::hci::LeRemoveDeviceFromResolvingListView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeRemoveDeviceFromResolvingListView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Remove Device from Resolving List");
-  DEBUG(id_, "   peer_identity_address={}", command_view.GetPeerIdentityAddress());
+  DEBUG(id_, "   peer_identity_address={}", command_view->GetPeerIdentityAddress());
   DEBUG(id_, "   peer_identity_address_type={}",
-        bluetooth::hci::PeerAddressTypeText(command_view.GetPeerIdentityAddressType()));
+        bluetooth::hci::PeerAddressTypeToString(command_view->GetPeerIdentityAddressType()));
 
   ErrorCode status = le_controller_.LeRemoveDeviceFromResolvingList(
-          command_view.GetPeerIdentityAddressType(), command_view.GetPeerIdentityAddress());
-  send_event_(bluetooth::hci::LeRemoveDeviceFromResolvingListCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetPeerIdentityAddressType(), command_view->GetPeerIdentityAddress());
+  send_event_(bluetooth::hci::LeRemoveDeviceFromResolvingListCompleteBuilder(kNumCommandPackets,
+                                                                             status));
 }
 
 void DualModeController::LeSetPeriodicAdvertisingParametersV1(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetPeriodicAdvertisingParametersV1View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetPeriodicAdvertisingParametersV1View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Periodic Advertising Parameters V1");
-  DEBUG(id_, "   advertising_handle={}", command_view.GetAdvertisingHandle());
+  DEBUG(id_, "   advertising_handle={}", command_view->GetAdvertisingHandle());
 
   ErrorCode status = le_controller_.LeSetPeriodicAdvertisingParameters(
-          command_view.GetAdvertisingHandle(), command_view.GetPeriodicAdvertisingIntervalMin(),
-          command_view.GetPeriodicAdvertisingIntervalMax(), command_view.GetIncludeTxPower());
-  send_event_(bluetooth::hci::LeSetPeriodicAdvertisingParametersV1CompleteBuilder::Create(
+          command_view->GetAdvertisingHandle(), command_view->GetPeriodicAdvertisingIntervalMin(),
+          command_view->GetPeriodicAdvertisingIntervalMax(), command_view->GetIncludeTxPower());
+  send_event_(bluetooth::hci::LeSetPeriodicAdvertisingParametersV1CompleteBuilder(
           kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetPeriodicAdvertisingData(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetPeriodicAdvertisingDataView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetPeriodicAdvertisingDataView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Periodic Advertising Data");
-  DEBUG(id_, "   advertising_handle={}", command_view.GetAdvertisingHandle());
+  DEBUG(id_, "   advertising_handle={}", command_view->GetAdvertisingHandle());
 
   ErrorCode status = le_controller_.LeSetPeriodicAdvertisingData(
-          command_view.GetAdvertisingHandle(), command_view.GetOperation(),
-          command_view.GetAdvertisingData());
-  send_event_(bluetooth::hci::LeSetPeriodicAdvertisingDataCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetAdvertisingHandle(), command_view->GetOperation(),
+          command_view->GetAdvertisingData());
+  send_event_(
+          bluetooth::hci::LeSetPeriodicAdvertisingDataCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetPeriodicAdvertisingEnable(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetPeriodicAdvertisingEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetPeriodicAdvertisingEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Periodic Advertising Enable");
-  DEBUG(id_, "   advertising_handle={}", command_view.GetAdvertisingHandle());
-  DEBUG(id_, "   enable={}", command_view.GetEnable() != 0);
+  DEBUG(id_, "   advertising_handle={}", command_view->GetAdvertisingHandle());
+  DEBUG(id_, "   enable={}", command_view->GetEnable() != 0);
 
   ErrorCode status = le_controller_.LeSetPeriodicAdvertisingEnable(
-          command_view.GetEnable(), command_view.GetIncludeAdi(),
-          command_view.GetAdvertisingHandle());
-  send_event_(bluetooth::hci::LeSetPeriodicAdvertisingEnableCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetEnable(), command_view->GetIncludeAdi(),
+          command_view->GetAdvertisingHandle());
+  send_event_(bluetooth::hci::LeSetPeriodicAdvertisingEnableCompleteBuilder(kNumCommandPackets,
+                                                                            status));
 }
 
 void DualModeController::LePeriodicAdvertisingCreateSync(CommandView command) {
-  auto command_view = bluetooth::hci::LePeriodicAdvertisingCreateSyncView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LePeriodicAdvertisingCreateSyncView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Periodic Advertising Create Sync");
-  DEBUG(id_, "   advertiser_address={}", command_view.GetAdvertiserAddress());
+  DEBUG(id_, "   advertiser_address={}", command_view->GetAdvertiserAddress());
   DEBUG(id_, "   advertiser_address_type={}",
-        bluetooth::hci::AdvertiserAddressTypeText(command_view.GetAdvertiserAddressType()));
+        bluetooth::hci::AdvertiserAddressTypeToString(command_view->GetAdvertiserAddressType()));
 
   ErrorCode status = le_controller_.LePeriodicAdvertisingCreateSync(
-          command_view.GetOptions(), command_view.GetAdvertisingSid(),
-          command_view.GetAdvertiserAddressType(), command_view.GetAdvertiserAddress(),
-          command_view.GetSkip(), command_view.GetSyncTimeout(), command_view.GetSyncCteType());
-  send_event_(bluetooth::hci::LePeriodicAdvertisingCreateSyncStatusBuilder::Create(
-          status, kNumCommandPackets));
+          command_view->GetOptions(), command_view->GetAdvertisingSid(),
+          command_view->GetAdvertiserAddressType(), command_view->GetAdvertiserAddress(),
+          command_view->GetSkip(), command_view->GetSyncTimeout(), command_view->GetSyncCteType());
+  send_event_(
+          bluetooth::hci::LePeriodicAdvertisingCreateSyncStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LePeriodicAdvertisingCreateSyncCancel(CommandView command) {
-  auto command_view = bluetooth::hci::LePeriodicAdvertisingCreateSyncCancelView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LePeriodicAdvertisingCreateSyncCancelView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Periodic Advertising Create Sync Cancel");
 
   ErrorCode status = le_controller_.LePeriodicAdvertisingCreateSyncCancel();
-  send_event_(bluetooth::hci::LePeriodicAdvertisingCreateSyncCancelCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LePeriodicAdvertisingCreateSyncCancelCompleteBuilder(
           kNumCommandPackets, status));
 }
 
 void DualModeController::LePeriodicAdvertisingTerminateSync(CommandView command) {
-  auto command_view = bluetooth::hci::LePeriodicAdvertisingTerminateSyncView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LePeriodicAdvertisingTerminateSyncView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Periodic Advertising Terminate Sync");
-  DEBUG(id_, "   sync_handle=0x{:x}", command_view.GetSyncHandle());
+  DEBUG(id_, "   sync_handle=0x{:x}", command_view->GetSyncHandle());
 
   ErrorCode status =
-          le_controller_.LePeriodicAdvertisingTerminateSync(command_view.GetSyncHandle());
-  send_event_(bluetooth::hci::LePeriodicAdvertisingTerminateSyncCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          le_controller_.LePeriodicAdvertisingTerminateSync(command_view->GetSyncHandle());
+  send_event_(bluetooth::hci::LePeriodicAdvertisingTerminateSyncCompleteBuilder(kNumCommandPackets,
+                                                                                status));
 }
 
 void DualModeController::LePeriodicAdvertisingSyncTransfer(CommandView command) {
-  auto command_view = bluetooth::hci::LePeriodicAdvertisingSyncTransferView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LePeriodicAdvertisingSyncTransferView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Periodic Advertising Sync Transfer");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
-  DEBUG(id_, "   service_data=0x{:x}", command_view.GetServiceData());
-  DEBUG(id_, "   sync_handle=0x{:x}", command_view.GetSyncHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
+  DEBUG(id_, "   service_data=0x{:x}", command_view->GetServiceData());
+  DEBUG(id_, "   sync_handle=0x{:x}", command_view->GetSyncHandle());
 
   ErrorCode status = le_controller_.LePeriodicAdvertisingSyncTransfer(
-          command_view.GetConnectionHandle(), command_view.GetServiceData(),
-          command_view.GetSyncHandle());
-  send_event_(bluetooth::hci::LePeriodicAdvertisingSyncTransferCompleteBuilder::Create(
-          kNumCommandPackets, status, command_view.GetConnectionHandle()));
+          command_view->GetConnectionHandle(), command_view->GetServiceData(),
+          command_view->GetSyncHandle());
+  send_event_(bluetooth::hci::LePeriodicAdvertisingSyncTransferCompleteBuilder(
+          kNumCommandPackets, status, command_view->GetConnectionHandle()));
 }
 
 void DualModeController::LePeriodicAdvertisingSetInfoTransfer(CommandView command) {
-  auto command_view = bluetooth::hci::LePeriodicAdvertisingSetInfoTransferView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LePeriodicAdvertisingSetInfoTransferView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Periodic Advertising Set Info Transfer");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
-  DEBUG(id_, "   service_data=0x{:x}", command_view.GetServiceData());
-  DEBUG(id_, "   advertising_handle=0x{:x}", command_view.GetAdvertisingHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
+  DEBUG(id_, "   service_data=0x{:x}", command_view->GetServiceData());
+  DEBUG(id_, "   advertising_handle=0x{:x}", command_view->GetAdvertisingHandle());
 
   ErrorCode status = le_controller_.LePeriodicAdvertisingSetInfoTransfer(
-          command_view.GetConnectionHandle(), command_view.GetServiceData(),
-          command_view.GetAdvertisingHandle());
-  send_event_(bluetooth::hci::LePeriodicAdvertisingSetInfoTransferCompleteBuilder::Create(
-          kNumCommandPackets, status, command_view.GetConnectionHandle()));
+          command_view->GetConnectionHandle(), command_view->GetServiceData(),
+          command_view->GetAdvertisingHandle());
+  send_event_(bluetooth::hci::LePeriodicAdvertisingSetInfoTransferCompleteBuilder(
+          kNumCommandPackets, status, command_view->GetConnectionHandle()));
 }
 
 void DualModeController::LeSetPeriodicAdvertisingSyncTransferParameters(CommandView command) {
   auto command_view =
-          bluetooth::hci::LeSetPeriodicAdvertisingSyncTransferParametersView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+          bluetooth::hci::LeSetPeriodicAdvertisingSyncTransferParametersView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Periodic Advertising Sync Transfer Parameters");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
-  DEBUG(id_, "   mode={}", bluetooth::hci::SyncTransferModeText(command_view.GetMode()));
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
+  DEBUG(id_, "   mode={}", bluetooth::hci::SyncTransferModeToString(command_view->GetMode()));
 
   ErrorCode status = le_controller_.LeSetPeriodicAdvertisingSyncTransferParameters(
-          command_view.GetConnectionHandle(), command_view.GetMode(), command_view.GetSkip(),
-          command_view.GetSyncTimeout(), command_view.GetCteType());
-  send_event_(bluetooth::hci::LeSetPeriodicAdvertisingSyncTransferParametersCompleteBuilder::Create(
-          kNumCommandPackets, status, command_view.GetConnectionHandle()));
+          command_view->GetConnectionHandle(), command_view->GetMode(), command_view->GetSkip(),
+          command_view->GetSyncTimeout(), command_view->GetCteType());
+  send_event_(bluetooth::hci::LeSetPeriodicAdvertisingSyncTransferParametersCompleteBuilder(
+          kNumCommandPackets, status, command_view->GetConnectionHandle()));
 }
 
 void DualModeController::LeSetDefaultPeriodicAdvertisingSyncTransferParameters(
         CommandView command) {
   auto command_view =
-          bluetooth::hci::LeSetDefaultPeriodicAdvertisingSyncTransferParametersView::Create(
+          bluetooth::hci::LeSetDefaultPeriodicAdvertisingSyncTransferParametersView::Decode(
                   command);
-  CHECK_PACKET_VIEW(command_view);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Default Periodic Advertising Sync Transfer Parameters");
-  DEBUG(id_, "   mode={}", bluetooth::hci::SyncTransferModeText(command_view.GetMode()));
+  DEBUG(id_, "   mode={}", bluetooth::hci::SyncTransferModeToString(command_view->GetMode()));
 
   ErrorCode status = le_controller_.LeSetDefaultPeriodicAdvertisingSyncTransferParameters(
-          command_view.GetMode(), command_view.GetSkip(), command_view.GetSyncTimeout(),
-          command_view.GetCteType());
-  send_event_(bluetooth::hci::LeSetDefaultPeriodicAdvertisingSyncTransferParametersCompleteBuilder::
-                      Create(kNumCommandPackets, status));
-}
-
-void DualModeController::LeAddDeviceToPeriodicAdvertiserList(CommandView command) {
-  auto command_view = bluetooth::hci::LeAddDeviceToPeriodicAdvertiserListView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-
-  DEBUG(id_, "<< LE Add Device to Periodic Advertiser List");
-  DEBUG(id_, "   advertiser_address={}", command_view.GetAdvertiserAddress());
-  DEBUG(id_, "   advertiser_address_type={}",
-        bluetooth::hci::AdvertiserAddressTypeText(command_view.GetAdvertiserAddressType()));
-
-  ErrorCode status = le_controller_.LeAddDeviceToPeriodicAdvertiserList(
-          command_view.GetAdvertiserAddressType(), command_view.GetAdvertiserAddress(),
-          command_view.GetAdvertisingSid());
-  send_event_(bluetooth::hci::LeAddDeviceToPeriodicAdvertiserListCompleteBuilder::Create(
+          command_view->GetMode(), command_view->GetSkip(), command_view->GetSyncTimeout(),
+          command_view->GetCteType());
+  send_event_(bluetooth::hci::LeSetDefaultPeriodicAdvertisingSyncTransferParametersCompleteBuilder(
           kNumCommandPackets, status));
 }
 
+void DualModeController::LeAddDeviceToPeriodicAdvertiserList(CommandView command) {
+  auto command_view = bluetooth::hci::LeAddDeviceToPeriodicAdvertiserListView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+
+  DEBUG(id_, "<< LE Add Device to Periodic Advertiser List");
+  DEBUG(id_, "   advertiser_address={}", command_view->GetAdvertiserAddress());
+  DEBUG(id_, "   advertiser_address_type={}",
+        bluetooth::hci::AdvertiserAddressTypeToString(command_view->GetAdvertiserAddressType()));
+
+  ErrorCode status = le_controller_.LeAddDeviceToPeriodicAdvertiserList(
+          command_view->GetAdvertiserAddressType(), command_view->GetAdvertiserAddress(),
+          command_view->GetAdvertisingSid());
+  send_event_(bluetooth::hci::LeAddDeviceToPeriodicAdvertiserListCompleteBuilder(kNumCommandPackets,
+                                                                                 status));
+}
+
 void DualModeController::LeRemoveDeviceFromPeriodicAdvertiserList(CommandView command) {
-  auto command_view = bluetooth::hci::LeRemoveDeviceFromPeriodicAdvertiserListView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeRemoveDeviceFromPeriodicAdvertiserListView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Remove Device from Periodic Advertiser List");
-  DEBUG(id_, "   advertiser_address={}", command_view.GetAdvertiserAddress());
+  DEBUG(id_, "   advertiser_address={}", command_view->GetAdvertiserAddress());
   DEBUG(id_, "   advertiser_address_type={}",
-        bluetooth::hci::AdvertiserAddressTypeText(command_view.GetAdvertiserAddressType()));
+        bluetooth::hci::AdvertiserAddressTypeToString(command_view->GetAdvertiserAddressType()));
 
   ErrorCode status = le_controller_.LeRemoveDeviceFromPeriodicAdvertiserList(
-          command_view.GetAdvertiserAddressType(), command_view.GetAdvertiserAddress(),
-          command_view.GetAdvertisingSid());
-  send_event_(bluetooth::hci::LeRemoveDeviceFromPeriodicAdvertiserListCompleteBuilder::Create(
+          command_view->GetAdvertiserAddressType(), command_view->GetAdvertiserAddress(),
+          command_view->GetAdvertisingSid());
+  send_event_(bluetooth::hci::LeRemoveDeviceFromPeriodicAdvertiserListCompleteBuilder(
           kNumCommandPackets, status));
 }
 
 void DualModeController::LeClearPeriodicAdvertiserList(CommandView command) {
-  auto command_view = bluetooth::hci::LeClearPeriodicAdvertiserListView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeClearPeriodicAdvertiserListView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Clear Periodic Advertiser List");
 
   ErrorCode status = le_controller_.LeClearPeriodicAdvertiserList();
-  send_event_(bluetooth::hci::LeClearPeriodicAdvertiserListCompleteBuilder::Create(
-          kNumCommandPackets, status));
+  send_event_(
+          bluetooth::hci::LeClearPeriodicAdvertiserListCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeReadPeriodicAdvertiserListSize(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadPeriodicAdvertiserListSizeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadPeriodicAdvertiserListSizeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Periodic Advertiser List Size");
 
-  send_event_(bluetooth::hci::LeReadPeriodicAdvertiserListSizeCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadPeriodicAdvertiserListSizeCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.le_periodic_advertiser_list_size));
 }
 
 void DualModeController::LeSetExtendedScanParameters(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetExtendedScanParametersView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetExtendedScanParametersView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Extended Scan Parameters");
 
   ErrorCode status = le_controller_.LeSetExtendedScanParameters(
-          command_view.GetOwnAddressType(), command_view.GetScanningFilterPolicy(),
-          command_view.GetScanningPhys(), command_view.GetScanningPhyParameters());
-  send_event_(bluetooth::hci::LeSetExtendedScanParametersCompleteBuilder::Create(kNumCommandPackets,
-                                                                                 status));
+          command_view->GetOwnAddressType(), command_view->GetScanningFilterPolicy(),
+          command_view->GetScanningPhys(), command_view->GetScanningPhyParameters());
+  send_event_(
+          bluetooth::hci::LeSetExtendedScanParametersCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetExtendedScanEnable(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetExtendedScanEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetExtendedScanEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Extended Scan Enable");
-  DEBUG(id_, "   enable={}", command_view.GetEnable() == bluetooth::hci::Enable::ENABLED);
+  DEBUG(id_, "   enable={}", command_view->GetEnable() == bluetooth::hci::Enable::ENABLED);
 
   ErrorCode status = le_controller_.LeSetExtendedScanEnable(
-          command_view.GetEnable() == bluetooth::hci::Enable::ENABLED,
-          command_view.GetFilterDuplicates(), command_view.GetDuration(), command_view.GetPeriod());
-  send_event_(bluetooth::hci::LeSetExtendedScanEnableCompleteBuilder::Create(kNumCommandPackets,
-                                                                             status));
+          command_view->GetEnable() == bluetooth::hci::Enable::ENABLED,
+          command_view->GetFilterDuplicates(), command_view->GetDuration(),
+          command_view->GetPeriod());
+  send_event_(bluetooth::hci::LeSetExtendedScanEnableCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeExtendedCreateConnectionV1(CommandView command) {
-  auto command_view = bluetooth::hci::LeExtendedCreateConnectionV1View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeExtendedCreateConnectionV1View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Extended Create Connection V1");
-  DEBUG(id_, "   peer_address={}", command_view.GetPeerAddress());
+  DEBUG(id_, "   peer_address={}", command_view->GetPeerAddress());
   DEBUG(id_, "   peer_address_type={}",
-        bluetooth::hci::PeerAddressTypeText(command_view.GetPeerAddressType()));
+        bluetooth::hci::PeerAddressTypeToString(command_view->GetPeerAddressType()));
   DEBUG(id_, "   initiator_filter_policy={}",
-        bluetooth::hci::InitiatorFilterPolicyText(command_view.GetInitiatorFilterPolicy()));
+        bluetooth::hci::InitiatorFilterPolicyToString(command_view->GetInitiatorFilterPolicy()));
 
   AddressType peer_address_type;
-  switch (command_view.GetPeerAddressType()) {
+  switch (command_view->GetPeerAddressType()) {
     case PeerAddressType::PUBLIC_DEVICE_OR_IDENTITY_ADDRESS:
     default:
       peer_address_type = AddressType::PUBLIC_DEVICE_ADDRESS;
@@ -2716,161 +2690,160 @@ void DualModeController::LeExtendedCreateConnectionV1(CommandView command) {
   }
 
   ErrorCode status = le_controller_.LeExtendedCreateConnection(
-          command_view.GetInitiatorFilterPolicy(), command_view.GetOwnAddressType(),
+          command_view->GetInitiatorFilterPolicy(), command_view->GetOwnAddressType(),
           AddressWithType{
-                  command_view.GetPeerAddress(),
+                  command_view->GetPeerAddress(),
                   peer_address_type,
           },
-          command_view.GetInitiatingPhys(), command_view.GetInitiatingPhyParameters());
-  send_event_(bluetooth::hci::LeExtendedCreateConnectionV1StatusBuilder::Create(
-          status, kNumCommandPackets));
+          command_view->GetInitiatingPhys(), command_view->GetInitiatingPhyParameters());
+  send_event_(
+          bluetooth::hci::LeExtendedCreateConnectionV1StatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeReadTransmitPower(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadTransmitPowerView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadTransmitPowerView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Transmit Power");
 
-  send_event_(bluetooth::hci::LeReadTransmitPowerCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadTransmitPowerCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, kTransmitPowerLevel, kTransmitPowerLevel));
 }
 
 void DualModeController::LeSetPrivacyMode(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetPrivacyModeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetPrivacyModeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Privacy Mode");
-  DEBUG(id_, "   peer_identity_address={}", command_view.GetPeerIdentityAddress());
+  DEBUG(id_, "   peer_identity_address={}", command_view->GetPeerIdentityAddress());
   DEBUG(id_, "   peer_identity_address_type={}",
-        bluetooth::hci::PeerAddressTypeText(command_view.GetPeerIdentityAddressType()));
-  DEBUG(id_, "   privacy_mode={}", bluetooth::hci::PrivacyModeText(command_view.GetPrivacyMode()));
+        bluetooth::hci::PeerAddressTypeToString(command_view->GetPeerIdentityAddressType()));
+  DEBUG(id_, "   privacy_mode={}",
+        bluetooth::hci::PrivacyModeToString(command_view->GetPrivacyMode()));
 
-  ErrorCode status = le_controller_.LeSetPrivacyMode(command_view.GetPeerIdentityAddressType(),
-                                                     command_view.GetPeerIdentityAddress(),
-                                                     command_view.GetPrivacyMode());
-  send_event_(bluetooth::hci::LeSetPrivacyModeCompleteBuilder::Create(kNumCommandPackets, status));
+  ErrorCode status = le_controller_.LeSetPrivacyMode(command_view->GetPeerIdentityAddressType(),
+                                                     command_view->GetPeerIdentityAddress(),
+                                                     command_view->GetPrivacyMode());
+  send_event_(bluetooth::hci::LeSetPrivacyModeCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeReadRemoteFeaturesPage0(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadRemoteFeaturesPage0View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeReadRemoteFeaturesPage0View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE Read Remote Features Page 0");
   DEBUG(id_, "   connection_handle=0x{:x}", handle);
 
   auto status = le_controller_.LeReadRemoteFeaturesPage0(handle);
 
-  send_event_(bluetooth::hci::LeReadRemoteFeaturesPage0StatusBuilder::Create(status,
-                                                                             kNumCommandPackets));
+  send_event_(bluetooth::hci::LeReadRemoteFeaturesPage0StatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeEncrypt(CommandView command) {
-  auto command_view = bluetooth::hci::LeEncryptView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeEncryptView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Encrypt");
 
   auto encrypted_data =
-          rootcanal::crypto::aes_128(command_view.GetKey(), command_view.GetPlaintextData());
+          rootcanal::crypto::aes_128(command_view->GetKey(), command_view->GetPlaintextData());
 
-  send_event_(bluetooth::hci::LeEncryptCompleteBuilder::Create(kNumCommandPackets,
-                                                               ErrorCode::SUCCESS, encrypted_data));
+  send_event_(bluetooth::hci::LeEncryptCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS,
+                                                       encrypted_data));
 }
 
 void DualModeController::LeRand(CommandView command) {
-  auto command_view = bluetooth::hci::LeRandView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeRandView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Rand");
 
-  send_event_(bluetooth::hci::LeRandCompleteBuilder::Create(kNumCommandPackets, ErrorCode::SUCCESS,
-                                                            random_generator_()));
+  send_event_(bluetooth::hci::LeRandCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS,
+                                                    random_generator_()));
 }
 
 void DualModeController::LeReadSupportedStates(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadSupportedStatesView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadSupportedStatesView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Supported States");
 
-  send_event_(bluetooth::hci::LeReadSupportedStatesCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadSupportedStatesCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.le_supported_states));
 }
 
 void DualModeController::LeRemoteConnectionParameterRequestReply(CommandView command) {
-  auto command_view = bluetooth::hci::LeRemoteConnectionParameterRequestReplyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeRemoteConnectionParameterRequestReplyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Remote Connection Parameters Request Reply");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   auto status = le_controller_.LeRemoteConnectionParameterRequestReply(
-          command_view.GetConnectionHandle(), command_view.GetIntervalMin(),
-          command_view.GetIntervalMax(), command_view.GetTimeout(), command_view.GetLatency(),
-          command_view.GetMinimumCeLength(), command_view.GetMaximumCeLength());
-  send_event_(bluetooth::hci::LeRemoteConnectionParameterRequestReplyCompleteBuilder::Create(
-          kNumCommandPackets, status, command_view.GetConnectionHandle()));
+          command_view->GetConnectionHandle(), command_view->GetIntervalMin(),
+          command_view->GetIntervalMax(), command_view->GetTimeout(), command_view->GetLatency(),
+          command_view->GetMinimumCeLength(), command_view->GetMaximumCeLength());
+  send_event_(bluetooth::hci::LeRemoteConnectionParameterRequestReplyCompleteBuilder(
+          kNumCommandPackets, status, command_view->GetConnectionHandle()));
 }
 
 void DualModeController::LeRemoteConnectionParameterRequestNegativeReply(CommandView command) {
   auto command_view =
-          bluetooth::hci::LeRemoteConnectionParameterRequestNegativeReplyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+          bluetooth::hci::LeRemoteConnectionParameterRequestNegativeReplyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Remote Connection Parameters Request Negative Reply");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   auto status = le_controller_.LeRemoteConnectionParameterRequestNegativeReply(
-          command_view.GetConnectionHandle(), command_view.GetReason());
-  send_event_(
-          bluetooth::hci::LeRemoteConnectionParameterRequestNegativeReplyCompleteBuilder::Create(
-                  kNumCommandPackets, status, command_view.GetConnectionHandle()));
+          command_view->GetConnectionHandle(), command_view->GetReason());
+  send_event_(bluetooth::hci::LeRemoteConnectionParameterRequestNegativeReplyCompleteBuilder(
+          kNumCommandPackets, status, command_view->GetConnectionHandle()));
 }
 
 void DualModeController::RootcanalCommand(CommandView command) {
-  auto command_view = bluetooth::hci::RootcanalCommandView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::RootcanalCommandView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   using bluetooth::hci::RootcanalOpCode;
-  auto subop_code = command_view.GetSubopCode();
+  auto subop_code = command_view->GetSubopCode();
   auto status = ErrorCode::SUCCESS;
 
   switch (subop_code) {
     case RootcanalOpCode::SEND_HCI_EVENT: {
-      auto subcommand_view = bluetooth::hci::RootcanalSendHciEventView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::RootcanalSendHciEventView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
-      auto event_code = subcommand_view.GetEventCode();
-      auto payload = subcommand_view.GetPayload();
+      auto event_code = subcommand_view->GetEventCode();
+      auto payload = subcommand_view->GetPayload().bytes();
       bredr_controller_.ScheduleTask(
               std::chrono::milliseconds(5), [=, this, payload = std::move(payload)]() {
-                send_event_(bluetooth::hci::EventBuilder::Create(event_code, std::move(payload)));
+                send_event_(bluetooth::hci::EventBuilder(event_code, std::move(payload)));
               });
       break;
     }
     case RootcanalOpCode::SEND_HCI_ACL_DATA: {
-      auto subcommand_view = bluetooth::hci::RootcanalSendHciAclDataView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::RootcanalSendHciAclDataView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
-      auto handle = subcommand_view.GetHandle();
-      auto packet_boundary_flag = subcommand_view.GetPacketBoundaryFlag();
-      auto broadcast_flag = subcommand_view.GetBroadcastFlag();
-      auto payload = subcommand_view.GetPayload();
+      auto handle = subcommand_view->GetHandle();
+      auto packet_boundary_flag = subcommand_view->GetPacketBoundaryFlag();
+      auto broadcast_flag = subcommand_view->GetBroadcastFlag();
+      auto payload = subcommand_view->GetPayload().bytes();
       bredr_controller_.ScheduleTask(
               std::chrono::milliseconds(5), [=, this, payload = std::move(payload)]() {
-                send_acl_(bluetooth::hci::AclBuilder::Create(handle, packet_boundary_flag,
-                                                             broadcast_flag, std::move(payload)));
+                send_acl_(bluetooth::hci::AclBuilder(handle, packet_boundary_flag, broadcast_flag,
+                                                     std::move(payload)));
               });
 
       break;
     }
     case RootcanalOpCode::WRITE_BD_ADDR: {
-      auto subcommand_view = bluetooth::hci::RootcanalWriteBdAddrView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::RootcanalWriteBdAddrView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
-      Address bd_addr = subcommand_view.GetBdAddr();
+      Address bd_addr = subcommand_view->GetBdAddr();
       Device::SetAddress(bd_addr == Address::kEmpty ? default_address_ : bd_addr);
       break;
     }
@@ -2880,13 +2853,13 @@ void DualModeController::RootcanalCommand(CommandView command) {
     }
   }
 
-  send_event_(bluetooth::hci::RootcanalCommandCompleteBuilder::Create(kNumCommandPackets, status,
-                                                                      subop_code));
+  send_event_(
+          bluetooth::hci::RootcanalCommandCompleteBuilder(kNumCommandPackets, status, subop_code));
 }
 
 void DualModeController::LeGetVendorCapabilities(CommandView command) {
-  auto command_view = bluetooth::hci::LeGetVendorCapabilitiesView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeGetVendorCapabilitiesView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   if (!properties_.supports_le_get_vendor_capabilities_command) {
     SendCommandCompleteUnknownOpCodeEvent(OpCode::LE_GET_VENDOR_CAPABILITIES);
@@ -2917,307 +2890,318 @@ void DualModeController::LeGetVendorCapabilities(CommandView command) {
           ConnectionHandle::kVendorSpecificEventRangeEnd;
   vendor_capabilities.connection_proximity_threshold_support_ = 0x00;
 
-  send_event_(bluetooth::hci::LeGetVendorCapabilitiesCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS, vendor_capabilities.SerializeToBytes()));
+  send_event_(bluetooth::hci::LeGetVendorCapabilitiesCompleteBuilder(
+          kNumCommandPackets, ErrorCode::SUCCESS, EncodePacket(vendor_capabilities)));
 }
 
 void DualModeController::LeBatchScan(CommandView command) {
-  auto command_view = bluetooth::hci::LeBatchScanView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeBatchScanView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
   SendCommandCompleteUnknownOpCodeEvent(OpCode::LE_BATCH_SCAN);
 }
 
 void DualModeController::LeApcf(CommandView command) {
-  auto command_view = bluetooth::hci::LeApcfView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeApcfView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   if (!properties_.supports_le_apcf_vendor_command) {
     SendCommandCompleteUnknownOpCodeEvent(OpCode::LE_APCF);
     return;
   }
 
-  switch (command_view.GetApcfOpcode()) {
+  switch (command_view->GetApcfOpcode()) {
     case bluetooth::hci::ApcfOpcode::ENABLE: {
-      auto subcommand_view = bluetooth::hci::LeApcfEnableView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::LeApcfEnableView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Enable");
-      DEBUG(id_, "   enable={}", bluetooth::hci::EnableText(subcommand_view.GetApcfEnable()));
+      DEBUG(id_, "   enable={}", bluetooth::hci::EnableToString(subcommand_view->GetApcfEnable()));
 
-      ErrorCode status = le_controller_.LeApcfEnable(subcommand_view.GetApcfEnable() ==
+      ErrorCode status = le_controller_.LeApcfEnable(subcommand_view->GetApcfEnable() ==
                                                      bluetooth::hci::Enable::ENABLED);
-      send_event_(bluetooth::hci::LeApcfEnableCompleteBuilder::Create(
-              kNumCommandPackets, status, subcommand_view.GetApcfEnable()));
+      send_event_(bluetooth::hci::LeApcfEnableCompleteBuilder(kNumCommandPackets, status,
+                                                              subcommand_view->GetApcfEnable()));
       break;
     }
     case bluetooth::hci::ApcfOpcode::SET_FILTERING_PARAMETERS: {
-      auto subcommand_view = bluetooth::hci::LeApcfSetFilteringParametersView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view =
+              bluetooth::hci::LeApcfSetFilteringParametersView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Set Filtering Parameters");
-      DEBUG(id_, "   action={}", bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+      DEBUG(id_, "   action={}",
+            bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
 
       ErrorCode status = ErrorCode::INVALID_HCI_COMMAND_PARAMETERS;
       uint8_t apcf_available_spaces = 0;
 
-      switch (subcommand_view.GetApcfAction()) {
+      switch (subcommand_view->GetApcfAction()) {
         case bluetooth::hci::ApcfAction::ADD: {
           auto subsubcommand_view =
-                  bluetooth::hci::LeApcfAddFilteringParametersView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subsubcommand_view);
+                  bluetooth::hci::LeApcfAddFilteringParametersView::Decode(*subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view, *subcommand_view);
           status = le_controller_.LeApcfAddFilteringParameters(
-                  subsubcommand_view.GetApcfFilterIndex(),
-                  subsubcommand_view.GetApcfFeatureSelection(),
-                  subsubcommand_view.GetApcfListLogicType(),
-                  subsubcommand_view.GetApcfFilterLogicType(),
-                  subsubcommand_view.GetRssiHighThresh(), subsubcommand_view.GetDeliveryMode(),
-                  subsubcommand_view.GetOnfoundTimeout(), subsubcommand_view.GetOnfoundTimeoutCnt(),
-                  subsubcommand_view.GetRssiLowThresh(), subsubcommand_view.GetOnlostTimeout(),
-                  subsubcommand_view.GetNumOfTrackingEntries(), &apcf_available_spaces);
+                  subsubcommand_view->GetApcfFilterIndex(),
+                  subsubcommand_view->GetApcfFeatureSelection(),
+                  subsubcommand_view->GetApcfListLogicType(),
+                  subsubcommand_view->GetApcfFilterLogicType(),
+                  subsubcommand_view->GetRssiHighThresh(), subsubcommand_view->GetDeliveryMode(),
+                  subsubcommand_view->GetOnfoundTimeout(),
+                  subsubcommand_view->GetOnfoundTimeoutCnt(),
+                  subsubcommand_view->GetRssiLowThresh(), subsubcommand_view->GetOnlostTimeout(),
+                  subsubcommand_view->GetNumOfTrackingEntries(), &apcf_available_spaces);
           break;
         }
         case bluetooth::hci::ApcfAction::DELETE: {
           auto subsubcommand_view =
-                  bluetooth::hci::LeApcfDeleteFilteringParametersView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subsubcommand_view);
+                  bluetooth::hci::LeApcfDeleteFilteringParametersView::Decode(*subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view, *subcommand_view);
           status = le_controller_.LeApcfDeleteFilteringParameters(
-                  subsubcommand_view.GetApcfFilterIndex(), &apcf_available_spaces);
+                  subsubcommand_view->GetApcfFilterIndex(), &apcf_available_spaces);
           break;
         }
         case bluetooth::hci::ApcfAction::CLEAR: {
           auto subsubcommand_view =
-                  bluetooth::hci::LeApcfClearFilteringParametersView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subsubcommand_view);
+                  bluetooth::hci::LeApcfClearFilteringParametersView::Decode(*subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view, *subcommand_view);
           status = le_controller_.LeApcfClearFilteringParameters(&apcf_available_spaces);
           break;
         }
         default:
           INFO(id_, "unknown apcf action {}",
-               bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+               bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
           break;
       }
 
-      send_event_(bluetooth::hci::LeApcfSetFilteringParametersCompleteBuilder::Create(
-              kNumCommandPackets, status, subcommand_view.GetApcfAction(), apcf_available_spaces));
+      send_event_(bluetooth::hci::LeApcfSetFilteringParametersCompleteBuilder(
+              kNumCommandPackets, status, subcommand_view->GetApcfAction(), apcf_available_spaces));
       break;
     }
     case bluetooth::hci::ApcfOpcode::BROADCASTER_ADDRESS: {
-      auto subcommand_view = bluetooth::hci::LeApcfBroadcasterAddressView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::LeApcfBroadcasterAddressView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Broadcaster Address");
-      DEBUG(id_, "   action={}", bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+      DEBUG(id_, "   action={}",
+            bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
 
       ErrorCode status = ErrorCode::INVALID_HCI_COMMAND_PARAMETERS;
       uint8_t apcf_available_spaces = 0;
 
-      switch (subcommand_view.GetApcfAction()) {
+      switch (subcommand_view->GetApcfAction()) {
         case bluetooth::hci::ApcfAction::ADD: {
           auto subsubcommand_view =
-                  bluetooth::hci::LeApcfAddBroadcasterAddressView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subsubcommand_view);
+                  bluetooth::hci::LeApcfAddBroadcasterAddressView::Decode(*subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view, *subcommand_view);
           status = le_controller_.LeApcfBroadcasterAddress(
-                  bluetooth::hci::ApcfAction::ADD, subsubcommand_view.GetApcfFilterIndex(),
-                  subsubcommand_view.GetApcfBroadcasterAddress(),
-                  subsubcommand_view.GetApcfApplicationAddressType(), &apcf_available_spaces);
+                  bluetooth::hci::ApcfAction::ADD, subsubcommand_view->GetApcfFilterIndex(),
+                  subsubcommand_view->GetApcfBroadcasterAddress(),
+                  subsubcommand_view->GetApcfApplicationAddressType(), &apcf_available_spaces);
           break;
         }
         case bluetooth::hci::ApcfAction::DELETE: {
           auto subsubcommand_view =
-                  bluetooth::hci::LeApcfDeleteBroadcasterAddressView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subsubcommand_view);
+                  bluetooth::hci::LeApcfDeleteBroadcasterAddressView::Decode(*subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view, *subcommand_view);
           status = le_controller_.LeApcfBroadcasterAddress(
-                  bluetooth::hci::ApcfAction::DELETE, subsubcommand_view.GetApcfFilterIndex(),
-                  subsubcommand_view.GetApcfBroadcasterAddress(),
-                  subsubcommand_view.GetApcfApplicationAddressType(), &apcf_available_spaces);
+                  bluetooth::hci::ApcfAction::DELETE, subsubcommand_view->GetApcfFilterIndex(),
+                  subsubcommand_view->GetApcfBroadcasterAddress(),
+                  subsubcommand_view->GetApcfApplicationAddressType(), &apcf_available_spaces);
           break;
         }
         case bluetooth::hci::ApcfAction::CLEAR: {
           auto subsubcommand_view =
-                  bluetooth::hci::LeApcfClearBroadcasterAddressView::Create(subcommand_view);
-          CHECK_PACKET_VIEW(subsubcommand_view);
+                  bluetooth::hci::LeApcfClearBroadcasterAddressView::Decode(*subcommand_view);
+          CHECK_PACKET_VIEW(subsubcommand_view, *subcommand_view);
           status = le_controller_.LeApcfBroadcasterAddress(
-                  bluetooth::hci::ApcfAction::CLEAR, subsubcommand_view.GetApcfFilterIndex(),
+                  bluetooth::hci::ApcfAction::CLEAR, subsubcommand_view->GetApcfFilterIndex(),
                   Address(), bluetooth::hci::ApcfApplicationAddressType::NOT_APPLICABLE,
                   &apcf_available_spaces);
           break;
         }
         default:
           INFO(id_, "unknown apcf action {}",
-               bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+               bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
           break;
       }
 
-      send_event_(bluetooth::hci::LeApcfBroadcasterAddressCompleteBuilder::Create(
-              kNumCommandPackets, status, subcommand_view.GetApcfAction(), apcf_available_spaces));
+      send_event_(bluetooth::hci::LeApcfBroadcasterAddressCompleteBuilder(
+              kNumCommandPackets, status, subcommand_view->GetApcfAction(), apcf_available_spaces));
       break;
     }
     case bluetooth::hci::ApcfOpcode::SERVICE_UUID: {
-      auto subcommand_view = bluetooth::hci::LeApcfServiceUuidView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::LeApcfServiceUuidView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Service UUID");
-      DEBUG(id_, "   action={}", bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+      DEBUG(id_, "   action={}",
+            bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
 
       uint8_t apcf_available_spaces = 0;
       ErrorCode status = le_controller_.LeApcfServiceUuid(
-              subcommand_view.GetApcfAction(), subcommand_view.GetApcfFilterIndex(),
-              subcommand_view.GetAcpfUuidData(), &apcf_available_spaces);
-      send_event_(bluetooth::hci::LeApcfServiceUuidCompleteBuilder::Create(
-              kNumCommandPackets, status, subcommand_view.GetApcfAction(), apcf_available_spaces));
+              subcommand_view->GetApcfAction(), subcommand_view->GetApcfFilterIndex(),
+              subcommand_view->GetAcpfUuidData(), &apcf_available_spaces);
+      send_event_(bluetooth::hci::LeApcfServiceUuidCompleteBuilder(
+              kNumCommandPackets, status, subcommand_view->GetApcfAction(), apcf_available_spaces));
       break;
     }
     case bluetooth::hci::ApcfOpcode::SERVICE_SOLICITATION_UUID: {
       auto subcommand_view =
-              bluetooth::hci::LeApcfServiceSolicitationUuidView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+              bluetooth::hci::LeApcfServiceSolicitationUuidView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Service Solicitation UUID");
-      DEBUG(id_, "   action={}", bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+      DEBUG(id_, "   action={}",
+            bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
 
       uint8_t apcf_available_spaces = 0;
       ErrorCode status = le_controller_.LeApcfServiceSolicitationUuid(
-              subcommand_view.GetApcfAction(), subcommand_view.GetApcfFilterIndex(),
-              subcommand_view.GetAcpfUuidData(), &apcf_available_spaces);
-      send_event_(bluetooth::hci::LeApcfServiceSolicitationUuidCompleteBuilder::Create(
-              kNumCommandPackets, status, subcommand_view.GetApcfAction(), apcf_available_spaces));
+              subcommand_view->GetApcfAction(), subcommand_view->GetApcfFilterIndex(),
+              subcommand_view->GetAcpfUuidData(), &apcf_available_spaces);
+      send_event_(bluetooth::hci::LeApcfServiceSolicitationUuidCompleteBuilder(
+              kNumCommandPackets, status, subcommand_view->GetApcfAction(), apcf_available_spaces));
       break;
     }
     case bluetooth::hci::ApcfOpcode::LOCAL_NAME: {
-      auto subcommand_view = bluetooth::hci::LeApcfLocalNameView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::LeApcfLocalNameView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Local Name");
-      DEBUG(id_, "   action={}", bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+      DEBUG(id_, "   action={}",
+            bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
 
       uint8_t apcf_available_spaces = 0;
       ErrorCode status = le_controller_.LeApcfLocalName(
-              subcommand_view.GetApcfAction(), subcommand_view.GetApcfFilterIndex(),
-              subcommand_view.GetApcfLocalName(), &apcf_available_spaces);
-      send_event_(bluetooth::hci::LeApcfLocalNameCompleteBuilder::Create(
-              kNumCommandPackets, status, subcommand_view.GetApcfAction(), apcf_available_spaces));
+              subcommand_view->GetApcfAction(), subcommand_view->GetApcfFilterIndex(),
+              subcommand_view->GetApcfLocalName(), &apcf_available_spaces);
+      send_event_(bluetooth::hci::LeApcfLocalNameCompleteBuilder(
+              kNumCommandPackets, status, subcommand_view->GetApcfAction(), apcf_available_spaces));
       break;
     }
     case bluetooth::hci::ApcfOpcode::MANUFACTURER_DATA: {
-      auto subcommand_view = bluetooth::hci::LeApcfManufacturerDataView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::LeApcfManufacturerDataView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Manufacturer Data");
-      DEBUG(id_, "   action={}", bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+      DEBUG(id_, "   action={}",
+            bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
 
       uint8_t apcf_available_spaces = 0;
       ErrorCode status = le_controller_.LeApcfManufacturerData(
-              subcommand_view.GetApcfAction(), subcommand_view.GetApcfFilterIndex(),
-              subcommand_view.GetApcfManufacturerData(), &apcf_available_spaces);
-      send_event_(bluetooth::hci::LeApcfManufacturerDataCompleteBuilder::Create(
-              kNumCommandPackets, status, subcommand_view.GetApcfAction(), apcf_available_spaces));
+              subcommand_view->GetApcfAction(), subcommand_view->GetApcfFilterIndex(),
+              subcommand_view->GetApcfManufacturerData(), &apcf_available_spaces);
+      send_event_(bluetooth::hci::LeApcfManufacturerDataCompleteBuilder(
+              kNumCommandPackets, status, subcommand_view->GetApcfAction(), apcf_available_spaces));
       break;
     }
     case bluetooth::hci::ApcfOpcode::SERVICE_DATA: {
-      auto subcommand_view = bluetooth::hci::LeApcfServiceDataView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::LeApcfServiceDataView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Service Data");
-      DEBUG(id_, "   action={}", bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+      DEBUG(id_, "   action={}",
+            bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
 
       uint8_t apcf_available_spaces = 0;
       ErrorCode status = le_controller_.LeApcfServiceData(
-              subcommand_view.GetApcfAction(), subcommand_view.GetApcfFilterIndex(),
-              subcommand_view.GetApcfServiceData(), &apcf_available_spaces);
-      send_event_(bluetooth::hci::LeApcfServiceDataCompleteBuilder::Create(
-              kNumCommandPackets, status, subcommand_view.GetApcfAction(), apcf_available_spaces));
+              subcommand_view->GetApcfAction(), subcommand_view->GetApcfFilterIndex(),
+              subcommand_view->GetApcfServiceData(), &apcf_available_spaces);
+      send_event_(bluetooth::hci::LeApcfServiceDataCompleteBuilder(
+              kNumCommandPackets, status, subcommand_view->GetApcfAction(), apcf_available_spaces));
       break;
     }
     case bluetooth::hci::ApcfOpcode::TRANSPORT_DISCOVERY_SERVICE: {
       auto subcommand_view =
-              bluetooth::hci::LeApcfTransportDiscoveryServiceView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+              bluetooth::hci::LeApcfTransportDiscoveryServiceView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Transport Discovery Service");
-      DEBUG(id_, "   action={}", bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+      DEBUG(id_, "   action={}",
+            bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
 
-      send_event_(bluetooth::hci::LeApcfTransportDiscoveryServiceCompleteBuilder::Create(
+      send_event_(bluetooth::hci::LeApcfTransportDiscoveryServiceCompleteBuilder(
               kNumCommandPackets, ErrorCode::INVALID_HCI_COMMAND_PARAMETERS,
-              subcommand_view.GetApcfAction(), 0));
+              subcommand_view->GetApcfAction(), 0));
       break;
     }
     case bluetooth::hci::ApcfOpcode::AD_TYPE_FILTER: {
-      auto subcommand_view = bluetooth::hci::LeApcfAdTypeFilterView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::LeApcfAdTypeFilterView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF AD Type Filter");
-      DEBUG(id_, "   action={}", bluetooth::hci::ApcfActionText(subcommand_view.GetApcfAction()));
+      DEBUG(id_, "   action={}",
+            bluetooth::hci::ApcfActionToString(subcommand_view->GetApcfAction()));
 
       uint8_t apcf_available_spaces = 0;
       ErrorCode status = le_controller_.LeApcfAdTypeFilter(
-              subcommand_view.GetApcfAction(), subcommand_view.GetApcfFilterIndex(),
-              subcommand_view.GetApcfAdType(), subcommand_view.GetApcfAdData(),
-              subcommand_view.GetApcfAdDataMask(), &apcf_available_spaces);
-      send_event_(bluetooth::hci::LeApcfAdTypeFilterCompleteBuilder::Create(
-              kNumCommandPackets, status, subcommand_view.GetApcfAction(), apcf_available_spaces));
+              subcommand_view->GetApcfAction(), subcommand_view->GetApcfFilterIndex(),
+              subcommand_view->GetApcfAdType(), subcommand_view->GetApcfAdData(),
+              subcommand_view->GetApcfAdDataMask(), &apcf_available_spaces);
+      send_event_(bluetooth::hci::LeApcfAdTypeFilterCompleteBuilder(
+              kNumCommandPackets, status, subcommand_view->GetApcfAction(), apcf_available_spaces));
       break;
     }
     case bluetooth::hci::ApcfOpcode::READ_EXTENDED_FEATURES: {
-      auto subcommand_view = bluetooth::hci::LeApcfReadExtendedFeaturesView::Create(command_view);
-      CHECK_PACKET_VIEW(subcommand_view);
+      auto subcommand_view = bluetooth::hci::LeApcfReadExtendedFeaturesView::Decode(*command_view);
+      CHECK_PACKET_VIEW(subcommand_view, *command_view);
 
       DEBUG(id_, "<< LE APCF Read Extended Features");
 
-      send_event_(bluetooth::hci::LeApcfReadExtendedFeaturesCompleteBuilder::Create(
+      send_event_(bluetooth::hci::LeApcfReadExtendedFeaturesCompleteBuilder(
               kNumCommandPackets, ErrorCode::SUCCESS, kLeApcfTransportDiscoveryDataFilterSupported,
               kLeApcfAdTypeFilterSupported));
       break;
     }
     default:
-      ERROR(id_, "unknown APCF opcode {:#x}", static_cast<uint8_t>(command_view.GetApcfOpcode()));
+      ERROR(id_, "unknown APCF opcode {:#x}", static_cast<uint8_t>(command_view->GetApcfOpcode()));
 
-      send_event_(bluetooth::hci::LeApcfCompleteBuilder::Create(
+      send_event_(bluetooth::hci::LeApcfCompleteBuilder(
               kNumCommandPackets, ErrorCode::INVALID_HCI_COMMAND_PARAMETERS,
-              command_view.GetApcfOpcode(), std::vector<uint8_t>{}));
+              command_view->GetApcfOpcode(), std::vector<uint8_t>{}));
 
       invalid_packet_handler_(id_, InvalidPacketReason::kUnsupported,
                               fmt::format("unsupported APCF opcode {:#x}",
-                                          static_cast<uint8_t>(command_view.GetApcfOpcode())),
-                              command_view.bytes().bytes());
+                                          static_cast<uint8_t>(command_view->GetApcfOpcode())),
+                              command_view->bytes().bytes());
   }
 }
 
 void DualModeController::LeGetControllerActivityEnergyInfo(CommandView command) {
-  auto command_view = bluetooth::hci::LeGetControllerActivityEnergyInfoView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeGetControllerActivityEnergyInfoView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
   SendCommandCompleteUnknownOpCodeEvent(OpCode::LE_GET_CONTROLLER_ACTIVITY_ENERGY_INFO);
 }
 
 void DualModeController::LeExSetScanParameters(CommandView command) {
-  auto command_view = bluetooth::hci::LeExSetScanParametersView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeExSetScanParametersView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
   SendCommandCompleteUnknownOpCodeEvent(OpCode::LE_EX_SET_SCAN_PARAMETERS);
 }
 
 void DualModeController::LeAddDeviceToFilterAcceptListWithProximityThreshold(CommandView command) {
   auto command_view =
-          bluetooth::hci::LeAddDeviceToFilterAcceptListWithProximityThresholdView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+          bluetooth::hci::LeAddDeviceToFilterAcceptListWithProximityThresholdView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Add Device To Filter Accept List With Proximity Threshold");
-  DEBUG(id_, "   address={}", command_view.GetAddress());
+  DEBUG(id_, "   address={}", command_view->GetAddress());
 
   ErrorCode status = le_controller_.LeAddDeviceToFilterAcceptListWithProximityThreshold(
-          command_view.GetAddressType(), command_view.GetAddress(),
-          static_cast<int8_t>(command_view.GetConnectionPathLossThreshold()),
-          static_cast<int8_t>(command_view.GetConnectionRssiThreshold()));
-  send_event_(bluetooth::hci::LeAddDeviceToFilterAcceptListWithProximityThresholdCompleteBuilder::
-                      Create(kNumCommandPackets, status));
+          command_view->GetAddressType(), command_view->GetAddress(),
+          static_cast<int8_t>(command_view->GetConnectionPathLossThreshold()),
+          static_cast<int8_t>(command_view->GetConnectionRssiThreshold()));
+  send_event_(bluetooth::hci::LeAddDeviceToFilterAcceptListWithProximityThresholdCompleteBuilder(
+          kNumCommandPackets, status));
 }
 
 void DualModeController::GetControllerDebugInfo(CommandView command) {
-  auto command_view = bluetooth::hci::GetControllerDebugInfoView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::GetControllerDebugInfoView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Get Controller Debug Info");
 
-  send_event_(bluetooth::hci::GetControllerDebugInfoCompleteBuilder::Create(kNumCommandPackets,
-                                                                            ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::GetControllerDebugInfoCompleteBuilder(kNumCommandPackets,
+                                                                    ErrorCode::SUCCESS));
 }
 
 // CSR vendor command.
@@ -3246,7 +3230,7 @@ void DualModeController::CsrVendorCommand(CommandView command) {
   //
   // BlueZ has a reference implementation of the CSR vendor command.
 
-  std::vector<uint8_t> parameters(command.GetPayload());
+  std::vector<uint8_t> parameters(command.GetPayload().bytes());
 
   uint16_t type = 0;
   uint16_t length = 0;
@@ -3318,8 +3302,8 @@ complete:
   // Overwrite the command type.
   parameters[1] = 0x1;
   parameters[2] = 0x0;
-  send_event_(bluetooth::hci::EventBuilder::Create(bluetooth::hci::EventCode::VENDOR_SPECIFIC,
-                                                   std::move(parameters)));
+  send_event_(bluetooth::hci::EventBuilder(bluetooth::hci::EventCode::VENDOR_SPECIFIC,
+                                           std::move(parameters)));
 }
 
 void DualModeController::CsrReadVarid(CsrVarid varid, std::vector<uint8_t>& value) const {
@@ -3441,230 +3425,228 @@ void DualModeController::CsrWritePskey(CsrPskey pskey, std::vector<uint8_t> cons
 }
 
 void DualModeController::LeSetAdvertisingSetRandomAddress(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetAdvertisingSetRandomAddressView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetAdvertisingSetRandomAddressView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Advertising Set Random Address");
-  DEBUG(id_, "   advertising_handle={}", command_view.GetAdvertisingHandle());
-  DEBUG(id_, "   random_address={}", command_view.GetRandomAddress());
+  DEBUG(id_, "   advertising_handle={}", command_view->GetAdvertisingHandle());
+  DEBUG(id_, "   random_address={}", command_view->GetRandomAddress());
 
   ErrorCode status = le_controller_.LeSetAdvertisingSetRandomAddress(
-          command_view.GetAdvertisingHandle(), command_view.GetRandomAddress());
-  send_event_(bluetooth::hci::LeSetAdvertisingSetRandomAddressCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetAdvertisingHandle(), command_view->GetRandomAddress());
+  send_event_(bluetooth::hci::LeSetAdvertisingSetRandomAddressCompleteBuilder(kNumCommandPackets,
+                                                                              status));
 }
 
 void DualModeController::LeSetExtendedAdvertisingParametersV1(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetExtendedAdvertisingParametersV1View::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetExtendedAdvertisingParametersV1View::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Extended Advertising Parameters V1");
-  DEBUG(id_, "   advertising_handle={}", command_view.GetAdvertisingHandle());
+  DEBUG(id_, "   advertising_handle={}", command_view->GetAdvertisingHandle());
 
   ErrorCode status = le_controller_.LeSetExtendedAdvertisingParameters(
-          command_view.GetAdvertisingHandle(), command_view.GetAdvertisingEventProperties(),
-          command_view.GetPrimaryAdvertisingIntervalMin(),
-          command_view.GetPrimaryAdvertisingIntervalMax(),
-          command_view.GetPrimaryAdvertisingChannelMap(), command_view.GetOwnAddressType(),
-          command_view.GetPeerAddressType(), command_view.GetPeerAddress(),
-          command_view.GetAdvertisingFilterPolicy(), command_view.GetAdvertisingTxPower(),
-          command_view.GetPrimaryAdvertisingPhy(), command_view.GetSecondaryAdvertisingMaxSkip(),
-          command_view.GetSecondaryAdvertisingPhy(), command_view.GetAdvertisingSid(),
-          command_view.GetScanRequestNotificationEnable() == Enable::ENABLED);
+          command_view->GetAdvertisingHandle(), command_view->GetAdvertisingEventProperties(),
+          command_view->GetPrimaryAdvertisingIntervalMin(),
+          command_view->GetPrimaryAdvertisingIntervalMax(),
+          command_view->GetPrimaryAdvertisingChannelMap(), command_view->GetOwnAddressType(),
+          command_view->GetPeerAddressType(), command_view->GetPeerAddress(),
+          command_view->GetAdvertisingFilterPolicy(), command_view->GetAdvertisingTxPower(),
+          command_view->GetPrimaryAdvertisingPhy(), command_view->GetSecondaryAdvertisingMaxSkip(),
+          command_view->GetSecondaryAdvertisingPhy(), command_view->GetAdvertisingSid(),
+          command_view->GetScanRequestNotificationEnable() == Enable::ENABLED);
   // The selected TX power is always the requested TX power
   // at the moment.
-  send_event_(bluetooth::hci::LeSetExtendedAdvertisingParametersV1CompleteBuilder::Create(
-          kNumCommandPackets, status, command_view.GetAdvertisingTxPower()));
+  send_event_(bluetooth::hci::LeSetExtendedAdvertisingParametersV1CompleteBuilder(
+          kNumCommandPackets, status, command_view->GetAdvertisingTxPower()));
 }
 
 void DualModeController::LeSetExtendedAdvertisingData(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetExtendedAdvertisingDataView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetExtendedAdvertisingDataView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Extended Advertising Data");
-  DEBUG(id_, "   advertising_handle={}", command_view.GetAdvertisingHandle());
+  DEBUG(id_, "   advertising_handle={}", command_view->GetAdvertisingHandle());
 
   ErrorCode status = le_controller_.LeSetExtendedAdvertisingData(
-          command_view.GetAdvertisingHandle(), command_view.GetOperation(),
-          command_view.GetFragmentPreference(), command_view.GetAdvertisingData());
-  send_event_(bluetooth::hci::LeSetExtendedAdvertisingDataCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetAdvertisingHandle(), command_view->GetOperation(),
+          command_view->GetFragmentPreference(), command_view->GetAdvertisingData());
+  send_event_(
+          bluetooth::hci::LeSetExtendedAdvertisingDataCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetExtendedScanResponseData(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetExtendedScanResponseDataView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetExtendedScanResponseDataView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Extended Scan Response Data");
-  DEBUG(id_, "   advertising_handle={}", command_view.GetAdvertisingHandle());
+  DEBUG(id_, "   advertising_handle={}", command_view->GetAdvertisingHandle());
 
   ErrorCode status = le_controller_.LeSetExtendedScanResponseData(
-          command_view.GetAdvertisingHandle(), command_view.GetOperation(),
-          command_view.GetFragmentPreference(), command_view.GetScanResponseData());
-  send_event_(bluetooth::hci::LeSetExtendedScanResponseDataCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetAdvertisingHandle(), command_view->GetOperation(),
+          command_view->GetFragmentPreference(), command_view->GetScanResponseData());
+  send_event_(
+          bluetooth::hci::LeSetExtendedScanResponseDataCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeSetExtendedAdvertisingEnable(CommandView command) {
-  auto command_view = bluetooth::hci::LeSetExtendedAdvertisingEnableView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeSetExtendedAdvertisingEnableView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Set Extended Advertising Enable");
-  DEBUG(id_, "   enable={}", command_view.GetEnable() == bluetooth::hci::Enable::ENABLED);
-  for (auto const& set : command_view.GetEnabledSets()) {
+  DEBUG(id_, "   enable={}", command_view->GetEnable() == bluetooth::hci::Enable::ENABLED);
+  for (auto const& set : command_view->GetEnabledSets()) {
     DEBUG(id_, "   advertising_handle={}", set.advertising_handle_);
   }
 
   ErrorCode status = le_controller_.LeSetExtendedAdvertisingEnable(
-          command_view.GetEnable() == bluetooth::hci::Enable::ENABLED,
-          command_view.GetEnabledSets());
-  send_event_(bluetooth::hci::LeSetExtendedAdvertisingEnableCompleteBuilder::Create(
-          kNumCommandPackets, status));
+          command_view->GetEnable() == bluetooth::hci::Enable::ENABLED,
+          command_view->GetEnabledSets());
+  send_event_(bluetooth::hci::LeSetExtendedAdvertisingEnableCompleteBuilder(kNumCommandPackets,
+                                                                            status));
 }
 
 void DualModeController::LeReadMaximumAdvertisingDataLength(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadMaximumAdvertisingDataLengthView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadMaximumAdvertisingDataLengthView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Maximum Advertising Data Length");
 
-  send_event_(bluetooth::hci::LeReadMaximumAdvertisingDataLengthCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadMaximumAdvertisingDataLengthCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.le_max_advertising_data_length));
 }
 
 void DualModeController::LeReadNumberOfSupportedAdvertisingSets(CommandView command) {
-  auto command_view = bluetooth::hci::LeReadNumberOfSupportedAdvertisingSetsView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeReadNumberOfSupportedAdvertisingSetsView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Read Number of Supported Advertising Sets");
 
-  send_event_(bluetooth::hci::LeReadNumberOfSupportedAdvertisingSetsCompleteBuilder::Create(
+  send_event_(bluetooth::hci::LeReadNumberOfSupportedAdvertisingSetsCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, properties_.le_num_supported_advertising_sets));
 }
 
 void DualModeController::LeRemoveAdvertisingSet(CommandView command) {
-  auto command_view = bluetooth::hci::LeRemoveAdvertisingSetView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeRemoveAdvertisingSetView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Remove Advertising Set");
-  DEBUG(id_, "   advertising_handle={}", command_view.GetAdvertisingHandle());
+  DEBUG(id_, "   advertising_handle={}", command_view->GetAdvertisingHandle());
 
-  auto status = le_controller_.LeRemoveAdvertisingSet(command_view.GetAdvertisingHandle());
-  send_event_(bluetooth::hci::LeRemoveAdvertisingSetCompleteBuilder::Create(kNumCommandPackets,
-                                                                            status));
+  auto status = le_controller_.LeRemoveAdvertisingSet(command_view->GetAdvertisingHandle());
+  send_event_(bluetooth::hci::LeRemoveAdvertisingSetCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeClearAdvertisingSets(CommandView command) {
-  auto command_view = bluetooth::hci::LeClearAdvertisingSetsView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeClearAdvertisingSetsView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Clear Advertising Sets");
 
   auto status = le_controller_.LeClearAdvertisingSets();
-  send_event_(bluetooth::hci::LeClearAdvertisingSetsCompleteBuilder::Create(kNumCommandPackets,
-                                                                            status));
+  send_event_(bluetooth::hci::LeClearAdvertisingSetsCompleteBuilder(kNumCommandPackets, status));
 }
 
 void DualModeController::LeStartEncryption(CommandView command) {
-  auto command_view = bluetooth::hci::LeStartEncryptionView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::LeStartEncryptionView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< LE Start Encryption");
-  DEBUG(id_, "   connection_handle=0x{:x}", command_view.GetConnectionHandle());
+  DEBUG(id_, "   connection_handle=0x{:x}", command_view->GetConnectionHandle());
 
   ErrorCode status = le_controller_.LeEnableEncryption(
-          command_view.GetConnectionHandle(), command_view.GetRand(), command_view.GetEdiv(),
-          command_view.GetLtk());
+          command_view->GetConnectionHandle(), command_view->GetRand(), command_view->GetEdiv(),
+          command_view->GetLtk());
 
-  send_event_(bluetooth::hci::LeStartEncryptionStatusBuilder::Create(status, kNumCommandPackets));
+  send_event_(bluetooth::hci::LeStartEncryptionStatusBuilder(status, kNumCommandPackets));
 }
 
 void DualModeController::LeLongTermKeyRequestReply(CommandView command) {
-  auto command_view = bluetooth::hci::LeLongTermKeyRequestReplyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeLongTermKeyRequestReplyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE Long Term Key Request Reply");
   DEBUG(id_, "   connection_handle=0x{:x}", handle);
 
   ErrorCode status =
-          le_controller_.LeLongTermKeyRequestReply(handle, command_view.GetLongTermKey());
+          le_controller_.LeLongTermKeyRequestReply(handle, command_view->GetLongTermKey());
 
-  send_event_(bluetooth::hci::LeLongTermKeyRequestReplyCompleteBuilder::Create(kNumCommandPackets,
-                                                                               status, handle));
+  send_event_(bluetooth::hci::LeLongTermKeyRequestReplyCompleteBuilder(kNumCommandPackets, status,
+                                                                       handle));
 }
 
 void DualModeController::LeLongTermKeyRequestNegativeReply(CommandView command) {
-  auto command_view = bluetooth::hci::LeLongTermKeyRequestNegativeReplyView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
-  uint16_t handle = command_view.GetConnectionHandle();
+  auto command_view = bluetooth::hci::LeLongTermKeyRequestNegativeReplyView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
+  uint16_t handle = command_view->GetConnectionHandle();
 
   DEBUG(id_, "<< LE Long Term Key Request Negative Reply");
   DEBUG(id_, "   connection_handle=0x{:x}", handle);
 
   ErrorCode status = le_controller_.LeLongTermKeyRequestNegativeReply(handle);
 
-  send_event_(bluetooth::hci::LeLongTermKeyRequestNegativeReplyCompleteBuilder::Create(
-          kNumCommandPackets, status, handle));
+  send_event_(bluetooth::hci::LeLongTermKeyRequestNegativeReplyCompleteBuilder(kNumCommandPackets,
+                                                                               status, handle));
 }
 
 void DualModeController::ReadConnectionAcceptTimeout(CommandView command) {
-  auto command_view = bluetooth::hci::ReadConnectionAcceptTimeoutView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadConnectionAcceptTimeoutView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Connection Accept Timeout");
 
-  send_event_(bluetooth::hci::ReadConnectionAcceptTimeoutCompleteBuilder::Create(
+  send_event_(bluetooth::hci::ReadConnectionAcceptTimeoutCompleteBuilder(
           kNumCommandPackets, ErrorCode::SUCCESS, bredr_controller_.GetConnectionAcceptTimeout()));
 }
 
 void DualModeController::WriteConnectionAcceptTimeout(CommandView command) {
-  auto command_view = bluetooth::hci::WriteConnectionAcceptTimeoutView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteConnectionAcceptTimeoutView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Connection Accept Timeout");
 
-  bredr_controller_.SetConnectionAcceptTimeout(command_view.GetConnAcceptTimeout());
+  bredr_controller_.SetConnectionAcceptTimeout(command_view->GetConnAcceptTimeout());
 
-  send_event_(bluetooth::hci::WriteConnectionAcceptTimeoutCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::WriteConnectionAcceptTimeoutCompleteBuilder(kNumCommandPackets,
+                                                                          ErrorCode::SUCCESS));
 }
 
 void DualModeController::ReadLoopbackMode(CommandView command) {
-  auto command_view = bluetooth::hci::ReadLoopbackModeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::ReadLoopbackModeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Read Loopback Mode");
 
-  send_event_(bluetooth::hci::ReadLoopbackModeCompleteBuilder::Create(
-          kNumCommandPackets, ErrorCode::SUCCESS, loopback_mode_));
+  send_event_(bluetooth::hci::ReadLoopbackModeCompleteBuilder(kNumCommandPackets,
+                                                              ErrorCode::SUCCESS, loopback_mode_));
 }
 
 void DualModeController::WriteLoopbackMode(CommandView command) {
-  auto command_view = bluetooth::hci::WriteLoopbackModeView::Create(command);
-  CHECK_PACKET_VIEW(command_view);
+  auto command_view = bluetooth::hci::WriteLoopbackModeView::Decode(command);
+  CHECK_PACKET_VIEW(command_view, command);
 
   DEBUG(id_, "<< Write Loopback Mode");
   DEBUG(id_, "   loopback_mode={}",
-        bluetooth::hci::LoopbackModeText(command_view.GetLoopbackMode()));
+        bluetooth::hci::LoopbackModeToString(command_view->GetLoopbackMode()));
 
-  loopback_mode_ = command_view.GetLoopbackMode();
+  loopback_mode_ = command_view->GetLoopbackMode();
   // ACL channel
   uint16_t acl_handle = 0x123;
-  send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
-          ErrorCode::SUCCESS, acl_handle, GetAddress(), bluetooth::hci::LinkType::ACL,
-          bluetooth::hci::Enable::DISABLED));
+  send_event_(bluetooth::hci::ConnectionCompleteBuilder(ErrorCode::SUCCESS, acl_handle,
+                                                        GetAddress(), bluetooth::hci::LinkType::ACL,
+                                                        bluetooth::hci::Enable::DISABLED));
   // SCO channel
   uint16_t sco_handle = 0x345;
-  send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
-          ErrorCode::SUCCESS, sco_handle, GetAddress(), bluetooth::hci::LinkType::SCO,
-          bluetooth::hci::Enable::DISABLED));
-  send_event_(bluetooth::hci::WriteLoopbackModeCompleteBuilder::Create(kNumCommandPackets,
-                                                                       ErrorCode::SUCCESS));
+  send_event_(bluetooth::hci::ConnectionCompleteBuilder(ErrorCode::SUCCESS, sco_handle,
+                                                        GetAddress(), bluetooth::hci::LinkType::SCO,
+                                                        bluetooth::hci::Enable::DISABLED));
+  send_event_(
+          bluetooth::hci::WriteLoopbackModeCompleteBuilder(kNumCommandPackets, ErrorCode::SUCCESS));
 }
 
 void DualModeController::IntelDdcConfigRead(CommandView command) {
-  std::vector<uint8_t> parameters(command.GetPayload());
+  std::vector<uint8_t> parameters(command.GetPayload().bytes());
   ASSERT(parameters.size() == 2);
   uint16_t id = parameters[0] | (parameters[1] << 8);
 
@@ -3673,13 +3655,13 @@ void DualModeController::IntelDdcConfigRead(CommandView command) {
 
   switch (id) {
     case 0x0204:
-      send_event_(bluetooth::hci::CommandCompleteBuilder::Create(
+      send_event_(bluetooth::hci::CommandCompleteBuilder(
               kNumCommandPackets, OpCode::INTEL_DDC_CONFIG_READ,
               std::vector<uint8_t>{static_cast<uint8_t>(ErrorCode::SUCCESS), 0x04, 0x02, 0x01,
                                    0x10}));
       break;
     default:
-      send_event_(bluetooth::hci::CommandCompleteBuilder::Create(
+      send_event_(bluetooth::hci::CommandCompleteBuilder(
               kNumCommandPackets, OpCode::INTEL_DDC_CONFIG_READ,
               std::vector<uint8_t>{static_cast<uint8_t>(ErrorCode::INVALID_HCI_COMMAND_PARAMETERS),
                                    0x00, 0x00}));
@@ -3688,7 +3670,7 @@ void DualModeController::IntelDdcConfigRead(CommandView command) {
 }
 
 void DualModeController::IntelDdcConfigWrite(CommandView command) {
-  std::vector<uint8_t> parameters(command.GetPayload());
+  std::vector<uint8_t> parameters(command.GetPayload().bytes());
   size_t offset = 0;
 
   DEBUG(id_, "<< Intel DDC Config Write");
@@ -3712,7 +3694,7 @@ void DualModeController::IntelDdcConfigWrite(CommandView command) {
     }
   }
 
-  send_event_(bluetooth::hci::CommandCompleteBuilder::Create(
+  send_event_(bluetooth::hci::CommandCompleteBuilder(
           kNumCommandPackets, OpCode::INTEL_DDC_CONFIG_WRITE,
           std::vector<uint8_t>{static_cast<uint8_t>(ErrorCode::SUCCESS), 0x00, 0x00}));
 }

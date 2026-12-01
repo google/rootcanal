@@ -131,13 +131,12 @@ __attribute__((visibility("default"))) void ffi_controller_receive_ll(void* cont
   DualModeController* controller = reinterpret_cast<DualModeController*>(controller_);
   std::shared_ptr<std::vector<uint8_t>> bytes =
           std::make_shared<std::vector<uint8_t>>(data, data + data_len);
-  model::packets::LinkLayerPacketView packet =
-          model::packets::LinkLayerPacketView::Create(pdl::packet::slice(bytes));
-  if (!packet.IsValid()) {
+  auto packet = model::packets::LinkLayerPacketView::Decode(pdl::packet::slice(bytes));
+  if (!packet.has_value()) {
     WARNING("Dropping malformed LL packet");
     return;
   }
-  controller->ReceiveLinkLayerPacket(packet, Phy::Type(phy), rssi);
+  controller->ReceiveLinkLayerPacket(*packet, Phy::Type(phy), rssi);
 }
 
 __attribute__((visibility("default"))) bool ffi_controller_set_properties(

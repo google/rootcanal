@@ -46,10 +46,9 @@ void PhyDevice::SetAddress(bluetooth::hci::Address address) {
 void PhyDevice::Receive(std::vector<uint8_t> const& packet, Phy::Type type, int8_t rssi) {
   std::shared_ptr<std::vector<uint8_t>> packet_copy =
           std::make_shared<std::vector<uint8_t>>(packet);
-  model::packets::LinkLayerPacketView packet_view =
-          model::packets::LinkLayerPacketView::Create(pdl::packet::slice(packet_copy));
-  if (packet_view.IsValid()) {
-    device_->ReceiveLinkLayerPacket(std::move(packet_view), type, rssi);
+  auto packet_view = model::packets::LinkLayerPacketView::Decode(pdl::packet::slice(packet_copy));
+  if (packet_view.has_value()) {
+    device_->ReceiveLinkLayerPacket(std::move(*packet_view), type, rssi);
   } else {
     WARNING("received invalid LL packet");
   }

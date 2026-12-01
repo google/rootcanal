@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "log.h"
+#include "packet_sink.h"
 #include "packets/bredr_bb_packets.h"
 #include "packets/link_layer_packets.h"
 #include "pcap.h"
@@ -41,8 +42,7 @@ BaseBandSniffer::BaseBandSniffer(const std::string& filename) {
   output_.flush();
 }
 
-void BaseBandSniffer::AppendRecord(std::unique_ptr<bredr_bb::BaseBandPacketBuilder> packet) {
-  std::vector<uint8_t> bytes = packet->SerializeToBytes();
+void BaseBandSniffer::AppendRecord(std::vector<uint8_t> const& bytes) {
   pcap::WriteRecordHeader(output_, bytes.size());
   output_.write((char*)bytes.data(), bytes.size());
   output_.flush();
@@ -122,12 +122,12 @@ void BaseBandSniffer::ReceiveLinkLayerPacket(model::packets::LinkLayerPacketView
   uint8_t reference_uap = uap;
 
   if (packet_type == model::packets::PacketType::PAGE) {
-    auto page_view = model::packets::PageView::Create(packet);
-    ASSERT(page_view.IsValid());
+    auto page_view = model::packets::PageView::Decode(packet);
+    ASSERT(page_view.has_value());
 
     uint8_t bt_packet_type = 0b0010;  // FHS
 
-    AppendRecord(bredr_bb::FHSAclPacketBuilder::Create(
+    AppendRecord(EncodePacket(bredr_bb::FHSAclPacketBuilder(
             rf_channel, signal_power, noise_power, access_code_offenses, corrected_header_bits,
             corrected_payload_bits, lower_address_part, reference_lap, reference_uap,
             BuildBtPacketHeader(uap, lt_addr, bt_packet_type, true, true, true), flags,
@@ -136,19 +136,19 @@ void BaseBandSniffer::ReceiveLinkLayerPacket(model::packets::LinkLayerPacketView
             0,  // eir
             0,  // sr
             0,  // sp
-            uap, nap, page_view.GetClassOfDevice(),
+            uap, nap, page_view->GetClassOfDevice(),
             1,  // lt_addr
             0,  // clk
             0,  // page_scan_mode
             0   // crc
-            ));
+            )));
   } else if (packet_type == model::packets::PacketType::LMP) {
-    auto lmp_view = model::packets::LmpView::Create(packet);
-    ASSERT(lmp_view.IsValid());
-    auto lmp_bytes = lmp_view.GetPayload();
+    auto lmp_view = model::packets::LmpView::Decode(packet);
+    ASSERT(lmp_view.has_value());
+    auto lmp_bytes = lmp_view->GetPayload().bytes();
     uint8_t bt_packet_type = 0b0011;  // DM1
 
-    AppendRecord(bredr_bb::DM1AclPacketBuilder::Create(
+    AppendRecord(EncodePacket(bredr_bb::DM1AclPacketBuilder(
             rf_channel, signal_power, noise_power, access_code_offenses, corrected_header_bits,
             corrected_payload_bits, lower_address_part, reference_lap, reference_uap,
             BuildBtPacketHeader(uap, lt_addr, bt_packet_type, true, true, true), flags,
@@ -156,7 +156,7 @@ void BaseBandSniffer::ReceiveLinkLayerPacket(model::packets::LinkLayerPacketView
             1,    // flow
             std::move(lmp_bytes),
             0  // crc
-            ));
+            )));
   }
 }
 

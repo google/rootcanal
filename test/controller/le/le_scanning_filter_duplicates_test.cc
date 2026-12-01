@@ -24,6 +24,7 @@
 
 #include "hci/address.h"
 #include "model/controller/le_controller.h"
+#include "packet_sink.h"
 #include "packets/hci_packets.h"
 #include "packets/link_layer_packets.h"
 
@@ -86,14 +87,14 @@ public:
 
   /// Helper for building ScanResponse packets
   static model::packets::LinkLayerPacketView LeScanResponse(std::vector<uint8_t> const data = {}) {
-    return FromBuilder(model::packets::LeScanResponseBuilder::Create(
+    return FromBuilder(model::packets::LeScanResponseBuilder(
             Address::kEmpty, Address::kEmpty, model::packets::AddressType::PUBLIC, data));
   }
 
   /// Helper for building LeLegacyAdvertisingPdu packets
   static model::packets::LinkLayerPacketView LeLegacyAdvertisingPdu(
           std::vector<uint8_t> const data = {}) {
-    return FromBuilder(model::packets::LeLegacyAdvertisingPduBuilder::Create(
+    return FromBuilder(model::packets::LeLegacyAdvertisingPduBuilder(
             Address::kEmpty, Address::kEmpty, model::packets::AddressType::PUBLIC,
             model::packets::AddressType::PUBLIC, model::packets::LegacyAdvertisingType::ADV_IND,
             data));
@@ -102,16 +103,16 @@ public:
   /// Helper for building LeExtendedAdvertisingPdu packets
   static model::packets::LinkLayerPacketView LeExtendedAdvertisingPdu(
           std::vector<uint8_t> const data = {}) {
-    return FromBuilder(model::packets::LeExtendedAdvertisingPduBuilder::Create(
+    return FromBuilder(model::packets::LeExtendedAdvertisingPduBuilder(
             Address::kEmpty, Address::kEmpty, model::packets::AddressType::PUBLIC,
             model::packets::AddressType::PUBLIC, 0, 1, 0, 0, 0, model::packets::PhyType::LE_1M,
             model::packets::PhyType::LE_1M, 0, data));
   }
 
-  static model::packets::LinkLayerPacketView FromBuilder(
-          std::unique_ptr<pdl::packet::Builder> builder) {
-    auto data = std::make_shared<std::vector<uint8_t>>(builder->SerializeToBytes());
-    return model::packets::LinkLayerPacketView::Create(pdl::packet::slice(data));
+  template <typename Builder>
+  static model::packets::LinkLayerPacketView FromBuilder(Builder const& builder) {
+    auto data = std::make_shared<std::vector<uint8_t>>(EncodePacket(builder));
+    return *model::packets::LinkLayerPacketView::Decode(pdl::packet::slice(data));
   }
 
   enum Filtered {
@@ -142,11 +143,11 @@ protected:
   static unsigned event_listener_called_;
 
 private:
-  static void event_listener_(std::shared_ptr<EventBuilder> /* event */) {
+  static void event_listener_(std::shared_ptr<std::vector<uint8_t>> /* event */) {
     event_listener_called_++;
   }
 
-  static void remote_listener_(std::shared_ptr<model::packets::LinkLayerPacketBuilder> /* packet */,
+  static void remote_listener_(std::shared_ptr<std::vector<uint8_t>> /* packet */,
                                Phy::Type /* phy */, int8_t /* tx_power */) {}
 };
 

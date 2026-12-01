@@ -543,14 +543,14 @@ bool ControllerProperties::CheckSupportedFeatures() const {
   if ((lmp_page_0_reserved_bits & lmp_features[0]) != 0) {
     INFO("The page 0 feature bits 0x{:016x}"
          " are reserved in the specification {}",
-         lmp_page_0_reserved_bits & lmp_features[0], LmpVersionText(lmp_version));
+         lmp_page_0_reserved_bits & lmp_features[0], LmpVersionToString(lmp_version));
     return false;
   }
 
   if ((lmp_page_2_reserved_bits & lmp_features[2]) != 0) {
     INFO("The page 2 feature bits 0x{:016x}"
          " are reserved in the specification {}",
-         lmp_page_2_reserved_bits & lmp_features[2], LmpVersionText(lmp_version));
+         lmp_page_2_reserved_bits & lmp_features[2], LmpVersionToString(lmp_version));
     return false;
   }
 

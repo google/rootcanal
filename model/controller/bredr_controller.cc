@@ -40,6 +40,7 @@
 #include "model/controller/le_acl_connection.h"
 #include "model/controller/le_advertiser.h"
 #include "model/controller/sco_connection.h"
+#include "packet_sink.h"
 #include "packets/hci_packets.h"
 #include "packets/link_layer_packets.h"
 #include "phy.h"
@@ -156,8 +157,8 @@ ErrorCode BrEdrController::Disconnect(uint16_t handle, ErrorCode host_reason,
     const Address remote = connections_.GetScoAddress(handle);
     INFO(id_, "Disconnecting eSCO connection with {}", remote);
 
-    SendLinkLayerPacket(model::packets::ScoDisconnectBuilder::Create(
-            GetAddress(), remote, static_cast<uint8_t>(host_reason)));
+    SendLinkLayerPacket(model::packets::ScoDisconnectBuilder(GetAddress(), remote,
+                                                             static_cast<uint8_t>(host_reason)));
 
     connections_.Disconnect(handle, [this](TaskId task_id) { CancelScheduledTask(task_id); });
     SendDisconnectionCompleteEvent(handle, controller_reason);
@@ -171,7 +172,7 @@ ErrorCode BrEdrController::Disconnect(uint16_t handle, ErrorCode host_reason,
 
     auto sco_handle = connections_.GetScoConnectionHandle(connection.address);
     if (sco_handle.has_value()) {
-      SendLinkLayerPacket(model::packets::ScoDisconnectBuilder::Create(
+      SendLinkLayerPacket(model::packets::ScoDisconnectBuilder(
               connection.own_address, connection.address, static_cast<uint8_t>(host_reason)));
 
       connections_.Disconnect(*sco_handle,
@@ -179,7 +180,7 @@ ErrorCode BrEdrController::Disconnect(uint16_t handle, ErrorCode host_reason,
       SendDisconnectionCompleteEvent(*sco_handle, controller_reason);
     }
 
-    SendLinkLayerPacket(model::packets::DisconnectBuilder::Create(
+    SendLinkLayerPacket(model::packets::DisconnectBuilder(
             connection.own_address, connection.address, static_cast<uint8_t>(host_reason)));
 
     connections_.Disconnect(handle, [this](TaskId task_id) { CancelScheduledTask(task_id); });
@@ -211,9 +212,9 @@ ErrorCode BrEdrController::CreateConnectionCancel(Address bd_addr) {
   // Unknown Connection Identifier (0x02).
   if (IsEventUnmasked(EventCode::CONNECTION_COMPLETE)) {
     ScheduleTask(kNoDelayMs, [this, bd_addr]() {
-      send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
-              ErrorCode::UNKNOWN_CONNECTION, 0, bd_addr, bluetooth::hci::LinkType::ACL,
-              bluetooth::hci::Enable::DISABLED));
+      send_event_(bluetooth::hci::ConnectionCompleteBuilder(ErrorCode::UNKNOWN_CONNECTION, 0,
+                                                            bd_addr, bluetooth::hci::LinkType::ACL,
+                                                            bluetooth::hci::Enable::DISABLED));
     });
   }
 
@@ -266,7 +267,7 @@ ErrorCode BrEdrController::AcceptConnectionRequest(Address bd_addr, bool try_rol
     if (role == bluetooth::hci::Role::CENTRAL && IsEventUnmasked(EventCode::ROLE_CHANGE)) {
       INFO(id_, "Role at connection setup accepted");
       ScheduleTask(kNoDelayMs, [=, this]() {
-        send_event_(bluetooth::hci::RoleChangeBuilder::Create(ErrorCode::SUCCESS, bd_addr, role));
+        send_event_(bluetooth::hci::RoleChangeBuilder(ErrorCode::SUCCESS, bd_addr, role));
       });
     }
 
@@ -275,7 +276,7 @@ ErrorCode BrEdrController::AcceptConnectionRequest(Address bd_addr, bool try_rol
 
     if (IsEventUnmasked(EventCode::CONNECTION_COMPLETE)) {
       ScheduleTask(kNoDelayMs, [=, this]() {
-        send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
+        send_event_(bluetooth::hci::ConnectionCompleteBuilder(
                 ErrorCode::SUCCESS, connection_handle, bd_addr, bluetooth::hci::LinkType::ACL,
                 bluetooth::hci::Enable::DISABLED));
       });
@@ -283,7 +284,7 @@ ErrorCode BrEdrController::AcceptConnectionRequest(Address bd_addr, bool try_rol
 
     INFO(id_, "Sending page response to {}", bd_addr.ToString());
     SendLinkLayerPacket(
-            model::packets::PageResponseBuilder::Create(GetAddress(), bd_addr, try_role_switch));
+            model::packets::PageResponseBuilder(GetAddress(), bd_addr, try_role_switch));
 
     // If the current Host was initiating a connection to the same bd_addr,
     // send a connection complete event for the pending Create Connection
@@ -326,7 +327,7 @@ ErrorCode BrEdrController::AcceptConnectionRequest(Address bd_addr, bool try_rol
     }
 
     // Send eSCO connection response to peer.
-    SendLinkLayerPacket(model::packets::ScoConnectionResponseBuilder::Create(
+    SendLinkLayerPacket(model::packets::ScoConnectionResponseBuilder(
             GetAddress(), bd_addr, (uint8_t)status, link_parameters.transmission_interval,
             link_parameters.retransmission_window, link_parameters.rx_packet_length,
             link_parameters.tx_packet_length, link_parameters.air_mode, link_parameters.extended));
@@ -334,7 +335,7 @@ ErrorCode BrEdrController::AcceptConnectionRequest(Address bd_addr, bool try_rol
     // Schedule HCI Connection Complete event.
     if (IsEventUnmasked(EventCode::CONNECTION_COMPLETE)) {
       ScheduleTask(kNoDelayMs, [this, status, sco_handle, bd_addr]() {
-        send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
+        send_event_(bluetooth::hci::ConnectionCompleteBuilder(
                 ErrorCode(status), sco_handle, bd_addr, bluetooth::hci::LinkType::SCO,
                 bluetooth::hci::Enable::DISABLED));
       });
@@ -369,7 +370,7 @@ ErrorCode BrEdrController::ChangeConnectionPacketType(uint16_t connection_handle
 
   ScheduleTask(kNoDelayMs, [this, connection_handle, packet_type]() {
     if (IsEventUnmasked(EventCode::CONNECTION_PACKET_TYPE_CHANGED)) {
-      send_event_(bluetooth::hci::ConnectionPacketTypeChangedBuilder::Create(
+      send_event_(bluetooth::hci::ConnectionPacketTypeChangedBuilder(
               ErrorCode::SUCCESS, connection_handle, packet_type));
     }
   });
@@ -391,8 +392,8 @@ ErrorCode BrEdrController::ChangeConnectionLinkKey(uint16_t connection_handle) {
 ErrorCode BrEdrController::RemoteNameRequest(Address bd_addr, uint8_t /*page_scan_repetition_mode*/,
                                              uint16_t /*clock_offset*/) {
   // LMP features get requested with remote name requests.
-  SendLinkLayerPacket(model::packets::ReadRemoteLmpFeaturesBuilder::Create(GetAddress(), bd_addr));
-  SendLinkLayerPacket(model::packets::RemoteNameRequestBuilder::Create(GetAddress(), bd_addr));
+  SendLinkLayerPacket(model::packets::ReadRemoteLmpFeaturesBuilder(GetAddress(), bd_addr));
+  SendLinkLayerPacket(model::packets::RemoteNameRequestBuilder(GetAddress(), bd_addr));
 
   return ErrorCode::SUCCESS;
 }
@@ -404,8 +405,8 @@ ErrorCode BrEdrController::ReadRemoteSupportedFeatures(uint16_t connection_handl
   }
 
   auto& connection = connections_.GetAclConnection(connection_handle);
-  SendLinkLayerPacket(model::packets::ReadRemoteSupportedFeaturesBuilder::Create(
-          connection.own_address, connection.address));
+  SendLinkLayerPacket(model::packets::ReadRemoteSupportedFeaturesBuilder(connection.own_address,
+                                                                         connection.address));
   return ErrorCode::SUCCESS;
 }
 
@@ -417,7 +418,7 @@ ErrorCode BrEdrController::ReadRemoteExtendedFeatures(uint16_t connection_handle
   }
 
   auto& connection = connections_.GetAclConnection(connection_handle);
-  SendLinkLayerPacket(model::packets::ReadRemoteExtendedFeaturesBuilder::Create(
+  SendLinkLayerPacket(model::packets::ReadRemoteExtendedFeaturesBuilder(
           connection.own_address, connection.address, page_number));
   return ErrorCode::SUCCESS;
 }
@@ -429,8 +430,8 @@ ErrorCode BrEdrController::ReadRemoteVersionInformation(uint16_t connection_hand
   }
 
   auto& connection = connections_.GetAclConnection(connection_handle);
-  SendLinkLayerPacket(model::packets::ReadRemoteVersionInformationBuilder::Create(
-          connection.own_address, connection.address));
+  SendLinkLayerPacket(model::packets::ReadRemoteVersionInformationBuilder(connection.own_address,
+                                                                          connection.address));
   return ErrorCode::SUCCESS;
 }
 
@@ -441,8 +442,8 @@ ErrorCode BrEdrController::ReadClockOffset(uint16_t connection_handle) {
   }
 
   auto& connection = connections_.GetAclConnection(connection_handle);
-  SendLinkLayerPacket(model::packets::ReadClockOffsetBuilder::Create(connection.own_address,
-                                                                     connection.address));
+  SendLinkLayerPacket(
+          model::packets::ReadClockOffsetBuilder(connection.own_address, connection.address));
   return ErrorCode::SUCCESS;
 }
 
@@ -477,7 +478,7 @@ ErrorCode BrEdrController::AddScoConnection(uint16_t connection_handle, uint16_t
                                    ScoDatapath::NORMAL, true);
 
   // Send SCO connection request to peer.
-  SendLinkLayerPacket(model::packets::ScoConnectionRequestBuilder::Create(
+  SendLinkLayerPacket(model::packets::ScoConnectionRequestBuilder(
           GetAddress(), connection.address, connection_parameters.transmit_bandwidth,
           connection_parameters.receive_bandwidth, connection_parameters.max_latency,
           connection_parameters.voice_setting, connection_parameters.retransmission_effort,
@@ -514,7 +515,7 @@ ErrorCode BrEdrController::SetupSynchronousConnection(uint16_t connection_handle
                                    datapath);
 
   // Send eSCO connection request to peer.
-  SendLinkLayerPacket(model::packets::ScoConnectionRequestBuilder::Create(
+  SendLinkLayerPacket(model::packets::ScoConnectionRequestBuilder(
           GetAddress(), connection.address, transmit_bandwidth, receive_bandwidth, max_latency,
           voice_setting, retransmission_effort, packet_types, class_of_device_));
   return ErrorCode::SUCCESS;
@@ -551,14 +552,14 @@ ErrorCode BrEdrController::AcceptSynchronousConnection(Address bd_addr, uint32_t
   }
 
   // Send eSCO connection response to peer.
-  SendLinkLayerPacket(model::packets::ScoConnectionResponseBuilder::Create(
+  SendLinkLayerPacket(model::packets::ScoConnectionResponseBuilder(
           GetAddress(), bd_addr, (uint8_t)status, link_parameters.transmission_interval,
           link_parameters.retransmission_window, link_parameters.rx_packet_length,
           link_parameters.tx_packet_length, link_parameters.air_mode, link_parameters.extended));
 
   // Schedule HCI Synchronous Connection Complete event.
   ScheduleTask(kNoDelayMs, [this, status, sco_handle, bd_addr, link_parameters]() {
-    send_event_(bluetooth::hci::SynchronousConnectionCompleteBuilder::Create(
+    send_event_(bluetooth::hci::SynchronousConnectionCompleteBuilder(
             ErrorCode(status), sco_handle, bd_addr,
             link_parameters.extended ? bluetooth::hci::ScoLinkType::ESCO
                                      : bluetooth::hci::ScoLinkType::SCO,
@@ -586,12 +587,12 @@ ErrorCode BrEdrController::RejectSynchronousConnection(Address bd_addr, uint16_t
   connections_.CancelPendingScoConnection(bd_addr);
 
   // Send eSCO connection response to peer.
-  SendLinkLayerPacket(model::packets::ScoConnectionResponseBuilder::Create(
-          GetAddress(), bd_addr, reason, 0, 0, 0, 0, 0, 0));
+  SendLinkLayerPacket(model::packets::ScoConnectionResponseBuilder(GetAddress(), bd_addr, reason, 0,
+                                                                   0, 0, 0, 0, 0));
 
   // Schedule HCI Synchronous Connection Complete event.
   ScheduleTask(kNoDelayMs, [this, reason, bd_addr]() {
-    send_event_(bluetooth::hci::SynchronousConnectionCompleteBuilder::Create(
+    send_event_(bluetooth::hci::SynchronousConnectionCompleteBuilder(
             ErrorCode(reason), 0, bd_addr, bluetooth::hci::ScoLinkType::ESCO, 0, 0, 0, 0,
             bluetooth::hci::ScoAirMode::TRANSPARENT));
   });
@@ -902,9 +903,9 @@ ErrorCode BrEdrController::SniffMode(uint16_t connection_handle, uint16_t sniff_
 
   auto bd_addr = connection.address;
   ScheduleTask(kNoDelayMs, [=, this]() {
-    SendLinkLayerPacket(model::packets::SniffReqBuilder::Create(
-            GetAddress(), bd_addr, 0 /*timing_control_flag*/, d_sniff, t_sniff, sniff_attempt,
-            sniff_timeout));
+    SendLinkLayerPacket(model::packets::SniffReqBuilder(GetAddress(), bd_addr,
+                                                        0 /*timing_control_flag*/, d_sniff, t_sniff,
+                                                        sniff_attempt, sniff_timeout));
   });
   return ErrorCode::SUCCESS;
 }
@@ -919,8 +920,8 @@ ErrorCode BrEdrController::ExitSniffMode(uint16_t connection_handle) {
   if (connection.GetMode() != AclConnectionState::kSniffMode) {
     if (IsEventUnmasked(EventCode::MODE_CHANGE)) {
       ScheduleTask(kNoDelayMs, [this, connection_handle]() {
-        send_event_(bluetooth::hci::ModeChangeBuilder::Create(ErrorCode::SUCCESS, connection_handle,
-                                                              bluetooth::hci::Mode::ACTIVE, 0));
+        send_event_(bluetooth::hci::ModeChangeBuilder(ErrorCode::SUCCESS, connection_handle,
+                                                      bluetooth::hci::Mode::ACTIVE, 0));
       });
     }
     return ErrorCode::SUCCESS;
@@ -928,7 +929,7 @@ ErrorCode BrEdrController::ExitSniffMode(uint16_t connection_handle) {
 
   auto bd_addr = connection.address;
   ScheduleTask(kNoDelayMs, [=, this]() {
-    SendLinkLayerPacket(model::packets::UnsniffReqBuilder::Create(GetAddress(), bd_addr));
+    SendLinkLayerPacket(model::packets::UnsniffReqBuilder(GetAddress(), bd_addr));
   });
 
   return ErrorCode::SUCCESS;
@@ -968,7 +969,7 @@ ErrorCode BrEdrController::QosSetup(uint16_t connection_handle, uint8_t service_
                                                 ? 10000 /* us */
                                                 : delay_variation;
     ScheduleTask(kNoDelayMs, [=, this]() {
-      send_event_(bluetooth::hci::QosSetupCompleteBuilder::Create(
+      send_event_(bluetooth::hci::QosSetupCompleteBuilder(
               ErrorCode::SUCCESS, connection_handle, bluetooth::hci::ServiceType(service_type),
               selected_token_rate /* Token_Rate */, selected_peak_bandwidth /* Peak_Bandwidth */,
               selected_latency /* Latency */, selected_delay_variation /* Delay_Variation */));
@@ -1022,13 +1023,12 @@ ErrorCode BrEdrController::SwitchRole(Address bd_addr, bluetooth::hci::Role role
   }
 
   if (role != connection.GetRole()) {
-    SendLinkLayerPacket(model::packets::RoleSwitchRequestBuilder::Create(GetAddress(), bd_addr));
+    SendLinkLayerPacket(model::packets::RoleSwitchRequestBuilder(GetAddress(), bd_addr));
   } else if (IsEventUnmasked(EventCode::ROLE_CHANGE)) {
     // Note: the status is Success only if the role change procedure was
     // actually performed, otherwise the status is >0.
     ScheduleTask(kNoDelayMs, [this, bd_addr, role]() {
-      send_event_(bluetooth::hci::RoleChangeBuilder::Create(ErrorCode::ROLE_SWITCH_FAILED, bd_addr,
-                                                            role));
+      send_event_(bluetooth::hci::RoleChangeBuilder(ErrorCode::ROLE_SWITCH_FAILED, bd_addr, role));
     });
   }
 
@@ -1373,7 +1373,7 @@ BrEdrController::BrEdrController(const Address& address, const ControllerPropert
                     auto controller = static_cast<BrEdrController*>(user);
 
                     auto event_code = static_cast<EventCode>(data[0]);
-                    controller->send_event_(bluetooth::hci::EventBuilder::Create(
+                    controller->send_event_(bluetooth::hci::EventBuilder(
                             event_code, std::vector(data + 2, data + len)));
                   },
 
@@ -1384,7 +1384,7 @@ BrEdrController::BrEdrController(const Address& address, const ControllerPropert
                     Address source = controller->GetAddress();
                     Address dest(*to);
 
-                    controller->SendLinkLayerPacket(model::packets::LmpBuilder::Create(
+                    controller->SendLinkLayerPacket(model::packets::LmpBuilder(
                             source, dest, std::vector(data, data + len)));
                   }};
 
@@ -1400,11 +1400,10 @@ BrEdrController::BrEdrController(const Address& address, const ControllerPropert
 
 BrEdrController::~BrEdrController() {}
 
-void BrEdrController::SendLinkLayerPacket(
-        std::unique_ptr<model::packets::LinkLayerPacketBuilder> packet, int8_t tx_power) {
-  std::shared_ptr<model::packets::LinkLayerPacketBuilder> shared_packet = std::move(packet);
-  ScheduleTask(kNoDelayMs, [this, shared_packet, tx_power]() {
-    send_to_remote_(shared_packet, Phy::Type::BR_EDR, tx_power);
+void BrEdrController::SendLinkLayerPacket(std::shared_ptr<std::vector<uint8_t>> packet,
+                                          int8_t tx_power) {
+  ScheduleTask(kNoDelayMs, [this, packet = std::move(packet), tx_power]() {
+    send_to_remote_(packet, Phy::Type::BR_EDR, tx_power);
   });
 }
 
@@ -1421,13 +1420,11 @@ ErrorCode BrEdrController::SendScoToRemote(bluetooth::hci::ScoView sco_packet) {
   auto sco_data = sco_packet.GetData();
   std::vector<uint8_t> sco_data_bytes(sco_data.begin(), sco_data.end());
 
-  SendLinkLayerPacket(
-          model::packets::ScoBuilder::Create(source, destination, std::move(sco_data_bytes)));
+  SendLinkLayerPacket(model::packets::ScoBuilder(source, destination, std::move(sco_data_bytes)));
   return ErrorCode::SUCCESS;
 }
 
 void BrEdrController::IncomingPacket(model::packets::LinkLayerPacketView incoming, int8_t rssi) {
-  ASSERT(incoming.IsValid());
   auto destination_address = incoming.GetDestinationAddress();
   auto source_address = incoming.GetSourceAddress();
 
@@ -1435,7 +1432,7 @@ void BrEdrController::IncomingPacket(model::packets::LinkLayerPacketView incomin
   // packet if the destination address is not the local public address.
   if (destination_address != Address::kEmpty && destination_address != address_) {
     DEBUG(id_, "[LM] {} | Dropping {} packet not addressed to me {}->{}", address_,
-          PacketTypeText(incoming.GetType()), source_address, destination_address);
+          PacketTypeToString(incoming.GetType()), source_address, destination_address);
     return;
   }
 
@@ -1544,17 +1541,17 @@ void BrEdrController::IncomingPacket(model::packets::LinkLayerPacketView incomin
       break;
     default:
       WARNING(id_, "Dropping unhandled packet of type {}",
-              model::packets::PacketTypeText(incoming.GetType()));
+              model::packets::PacketTypeToString(incoming.GetType()));
   }
 }
 
 void BrEdrController::IncomingAclPacket(model::packets::LinkLayerPacketView incoming, int8_t rssi) {
-  auto acl = model::packets::AclView::Create(incoming);
-  ASSERT(acl.IsValid());
+  auto acl = model::packets::AclView::Decode(incoming);
+  ASSERT(acl.has_value());
 
-  auto acl_data = acl.GetData();
-  auto packet_boundary_flag = bluetooth::hci::PacketBoundaryFlag(acl.GetPacketBoundaryFlag());
-  auto broadcast_flag = bluetooth::hci::BroadcastFlag(acl.GetBroadcastFlag());
+  auto acl_data = acl->GetData();
+  auto packet_boundary_flag = bluetooth::hci::PacketBoundaryFlag(acl->GetPacketBoundaryFlag());
+  auto broadcast_flag = bluetooth::hci::BroadcastFlag(acl->GetBroadcastFlag());
 
   if (packet_boundary_flag ==
       bluetooth::hci::PacketBoundaryFlag::FIRST_NON_AUTOMATICALLY_FLUSHABLE) {
@@ -1574,9 +1571,8 @@ void BrEdrController::IncomingAclPacket(model::packets::LinkLayerPacketView inco
   auto& connection = connections_.GetAclConnection(*connection_handle);
   connection.SetRssi(rssi);
 
-  send_acl_(bluetooth::hci::AclBuilder::Create(
-          *connection_handle, packet_boundary_flag, broadcast_flag,
-          std::vector<uint8_t>(acl_data.begin(), acl_data.end())));
+  send_acl_(bluetooth::hci::AclBuilder(*connection_handle, packet_boundary_flag, broadcast_flag,
+                                       std::vector<uint8_t>(acl_data.begin(), acl_data.end())));
 }
 
 void BrEdrController::IncomingScoPacket(model::packets::LinkLayerPacketView incoming) {
@@ -1587,63 +1583,62 @@ void BrEdrController::IncomingScoPacket(model::packets::LinkLayerPacketView inco
     return;
   }
 
-  auto sco = model::packets::ScoView::Create(incoming);
-  ASSERT(sco.IsValid());
-  auto sco_data = sco.GetPayload();
-  std::vector<uint8_t> sco_data_bytes(sco_data.begin(), sco_data.end());
+  auto sco = model::packets::ScoView::Decode(incoming);
+  ASSERT(sco.has_value());
+  auto sco_data = sco->GetPayload().bytes();
 
-  INFO(id_, "Sco Packet [{}] {} -> {}", static_cast<int>(sco_data_bytes.size()),
+  INFO(id_, "Sco Packet [{}] {} -> {}", static_cast<int>(sco_data.size()),
        incoming.GetSourceAddress(), incoming.GetDestinationAddress());
 
-  send_sco_(bluetooth::hci::ScoBuilder::Create(
-          *sco_handle, bluetooth::hci::PacketStatusFlag::CORRECTLY_RECEIVED, sco_data_bytes));
+  send_sco_(bluetooth::hci::ScoBuilder(
+          *sco_handle, bluetooth::hci::PacketStatusFlag::CORRECTLY_RECEIVED, std::move(sco_data)));
 }
 
 void BrEdrController::IncomingRemoteNameRequest(model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::RemoteNameRequestView::Create(incoming);
-  ASSERT(view.IsValid());
+  auto view = model::packets::RemoteNameRequestView::Decode(incoming);
+  ASSERT(view.has_value());
 
-  SendLinkLayerPacket(model::packets::RemoteNameRequestResponseBuilder::Create(
+  SendLinkLayerPacket(model::packets::RemoteNameRequestResponseBuilder(
           incoming.GetDestinationAddress(), incoming.GetSourceAddress(), local_name_));
 }
 
 void BrEdrController::IncomingRemoteNameRequestResponse(
         model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::RemoteNameRequestResponseView::Create(incoming);
-  ASSERT(view.IsValid());
+  auto view = model::packets::RemoteNameRequestResponseView::Decode(incoming);
+  ASSERT(view.has_value());
 
   if (IsEventUnmasked(EventCode::REMOTE_NAME_REQUEST_COMPLETE)) {
-    send_event_(bluetooth::hci::RemoteNameRequestCompleteBuilder::Create(
-            ErrorCode::SUCCESS, incoming.GetSourceAddress(), view.GetName()));
+    send_event_(bluetooth::hci::RemoteNameRequestCompleteBuilder(
+            ErrorCode::SUCCESS, incoming.GetSourceAddress(), view->GetName()));
   }
 }
 
 void BrEdrController::IncomingReadRemoteLmpFeatures(model::packets::LinkLayerPacketView incoming) {
-  SendLinkLayerPacket(model::packets::ReadRemoteLmpFeaturesResponseBuilder::Create(
+  SendLinkLayerPacket(model::packets::ReadRemoteLmpFeaturesResponseBuilder(
           incoming.GetDestinationAddress(), incoming.GetSourceAddress(), host_supported_features_));
 }
 
 void BrEdrController::IncomingReadRemoteLmpFeaturesResponse(
         model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::ReadRemoteLmpFeaturesResponseView::Create(incoming);
-  ASSERT(view.IsValid());
+  auto view = model::packets::ReadRemoteLmpFeaturesResponseView::Decode(incoming);
+  ASSERT(view.has_value());
   if (IsEventUnmasked(EventCode::REMOTE_HOST_SUPPORTED_FEATURES_NOTIFICATION)) {
-    send_event_(bluetooth::hci::RemoteHostSupportedFeaturesNotificationBuilder::Create(
-            incoming.GetSourceAddress(), view.GetFeatures()));
+    send_event_(bluetooth::hci::RemoteHostSupportedFeaturesNotificationBuilder(
+            incoming.GetSourceAddress(), view->GetFeatures()));
   }
 }
 
 void BrEdrController::IncomingReadRemoteSupportedFeatures(
         model::packets::LinkLayerPacketView incoming) {
-  SendLinkLayerPacket(model::packets::ReadRemoteSupportedFeaturesResponseBuilder::Create(
+  SendLinkLayerPacket(model::packets::ReadRemoteSupportedFeaturesResponseBuilder(
           incoming.GetDestinationAddress(), incoming.GetSourceAddress(),
           properties_.lmp_features[0]));
 }
 
 void BrEdrController::IncomingReadRemoteSupportedFeaturesResponse(
         model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::ReadRemoteSupportedFeaturesResponseView::Create(incoming);
-  ASSERT(view.IsValid());
+  auto view = model::packets::ReadRemoteSupportedFeaturesResponseView::Decode(incoming);
+  ASSERT(view.has_value());
   Address source = incoming.GetSourceAddress();
   auto handle = connections_.GetAclConnectionHandle(source);
   if (!handle.has_value()) {
@@ -1651,29 +1646,29 @@ void BrEdrController::IncomingReadRemoteSupportedFeaturesResponse(
     return;
   }
   if (IsEventUnmasked(EventCode::READ_REMOTE_SUPPORTED_FEATURES_COMPLETE)) {
-    send_event_(bluetooth::hci::ReadRemoteSupportedFeaturesCompleteBuilder::Create(
-            ErrorCode::SUCCESS, *handle, view.GetFeatures()));
+    send_event_(bluetooth::hci::ReadRemoteSupportedFeaturesCompleteBuilder(
+            ErrorCode::SUCCESS, *handle, view->GetFeatures()));
   }
 }
 
 void BrEdrController::IncomingReadRemoteExtendedFeatures(
         model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::ReadRemoteExtendedFeaturesView::Create(incoming);
-  ASSERT(view.IsValid());
-  uint8_t page_number = view.GetPageNumber();
+  auto view = model::packets::ReadRemoteExtendedFeaturesView::Decode(incoming);
+  ASSERT(view.has_value());
+  uint8_t page_number = view->GetPageNumber();
   uint8_t error_code = static_cast<uint8_t>(ErrorCode::SUCCESS);
   if (page_number >= properties_.lmp_features.size()) {
     error_code = static_cast<uint8_t>(ErrorCode::INVALID_LMP_OR_LL_PARAMETERS);
   }
-  SendLinkLayerPacket(model::packets::ReadRemoteExtendedFeaturesResponseBuilder::Create(
+  SendLinkLayerPacket(model::packets::ReadRemoteExtendedFeaturesResponseBuilder(
           incoming.GetDestinationAddress(), incoming.GetSourceAddress(), error_code, page_number,
           GetMaxLmpFeaturesPageNumber(), GetLmpFeatures(page_number)));
 }
 
 void BrEdrController::IncomingReadRemoteExtendedFeaturesResponse(
         model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::ReadRemoteExtendedFeaturesResponseView::Create(incoming);
-  ASSERT(view.IsValid());
+  auto view = model::packets::ReadRemoteExtendedFeaturesResponseView::Decode(incoming);
+  ASSERT(view.has_value());
   Address source = incoming.GetSourceAddress();
   auto handle = connections_.GetAclConnectionHandle(source);
   if (!handle.has_value()) {
@@ -1681,14 +1676,14 @@ void BrEdrController::IncomingReadRemoteExtendedFeaturesResponse(
     return;
   }
   if (IsEventUnmasked(EventCode::READ_REMOTE_EXTENDED_FEATURES_COMPLETE)) {
-    send_event_(bluetooth::hci::ReadRemoteExtendedFeaturesCompleteBuilder::Create(
-            static_cast<ErrorCode>(view.GetStatus()), *handle, view.GetPageNumber(),
-            view.GetMaxPageNumber(), view.GetFeatures()));
+    send_event_(bluetooth::hci::ReadRemoteExtendedFeaturesCompleteBuilder(
+            static_cast<ErrorCode>(view->GetStatus()), *handle, view->GetPageNumber(),
+            view->GetMaxPageNumber(), view->GetFeatures()));
   }
 }
 
 void BrEdrController::IncomingReadRemoteVersion(model::packets::LinkLayerPacketView incoming) {
-  SendLinkLayerPacket(model::packets::ReadRemoteVersionInformationResponseBuilder::Create(
+  SendLinkLayerPacket(model::packets::ReadRemoteVersionInformationResponseBuilder(
           incoming.GetDestinationAddress(), incoming.GetSourceAddress(),
           static_cast<uint8_t>(properties_.lmp_version),
           static_cast<uint16_t>(properties_.lmp_subversion), properties_.company_identifier));
@@ -1696,8 +1691,8 @@ void BrEdrController::IncomingReadRemoteVersion(model::packets::LinkLayerPacketV
 
 void BrEdrController::IncomingReadRemoteVersionResponse(
         model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::ReadRemoteVersionInformationResponseView::Create(incoming);
-  ASSERT(view.IsValid());
+  auto view = model::packets::ReadRemoteVersionInformationResponseView::Decode(incoming);
+  ASSERT(view.has_value());
   Address source = incoming.GetSourceAddress();
 
   auto handle = connections_.GetAclConnectionHandle(source);
@@ -1708,21 +1703,21 @@ void BrEdrController::IncomingReadRemoteVersionResponse(
   }
 
   if (IsEventUnmasked(EventCode::READ_REMOTE_VERSION_INFORMATION_COMPLETE)) {
-    send_event_(bluetooth::hci::ReadRemoteVersionInformationCompleteBuilder::Create(
-            ErrorCode::SUCCESS, *handle, view.GetLmpVersion(), view.GetManufacturerName(),
-            view.GetLmpSubversion()));
+    send_event_(bluetooth::hci::ReadRemoteVersionInformationCompleteBuilder(
+            ErrorCode::SUCCESS, *handle, view->GetLmpVersion(), view->GetManufacturerName(),
+            view->GetLmpSubversion()));
   }
 }
 
 void BrEdrController::IncomingReadClockOffset(model::packets::LinkLayerPacketView incoming) {
-  SendLinkLayerPacket(model::packets::ReadClockOffsetResponseBuilder::Create(
+  SendLinkLayerPacket(model::packets::ReadClockOffsetResponseBuilder(
           incoming.GetDestinationAddress(), incoming.GetSourceAddress(), GetClockOffset()));
 }
 
 void BrEdrController::IncomingReadClockOffsetResponse(
         model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::ReadClockOffsetResponseView::Create(incoming);
-  ASSERT(view.IsValid());
+  auto view = model::packets::ReadClockOffsetResponseView::Decode(incoming);
+  ASSERT(view.has_value());
   Address source = incoming.GetSourceAddress();
   auto handle = connections_.GetAclConnectionHandle(source);
   if (!handle.has_value()) {
@@ -1730,16 +1725,16 @@ void BrEdrController::IncomingReadClockOffsetResponse(
     return;
   }
   if (IsEventUnmasked(EventCode::READ_CLOCK_OFFSET_COMPLETE)) {
-    send_event_(bluetooth::hci::ReadClockOffsetCompleteBuilder::Create(ErrorCode::SUCCESS, *handle,
-                                                                       view.GetOffset()));
+    send_event_(bluetooth::hci::ReadClockOffsetCompleteBuilder(ErrorCode::SUCCESS, *handle,
+                                                               view->GetOffset()));
   }
 }
 
 void BrEdrController::IncomingDisconnectPacket(model::packets::LinkLayerPacketView incoming) {
   INFO(id_, "Disconnect Packet");
 
-  auto disconnect = model::packets::DisconnectView::Create(incoming);
-  ASSERT(disconnect.IsValid());
+  auto disconnect = model::packets::DisconnectView::Decode(incoming);
+  ASSERT(disconnect.has_value());
 
   Address peer = incoming.GetSourceAddress();
   auto handle = connections_.GetAclConnectionHandle(peer);
@@ -1752,7 +1747,7 @@ void BrEdrController::IncomingDisconnectPacket(model::packets::LinkLayerPacketVi
                                      [this](TaskId task_id) { CancelScheduledTask(task_id); }),
              "GetHandle() returned invalid handle 0x{:x}", *handle);
 
-  uint8_t reason = disconnect.GetReason();
+  uint8_t reason = disconnect->GetReason();
   ASSERT(link_manager_remove_link(lm_.get(), reinterpret_cast<uint8_t (*)[6]>(peer.data())));
   SendDisconnectionCompleteEvent(*handle, ErrorCode(reason));
 }
@@ -1763,11 +1758,11 @@ void BrEdrController::IncomingInquiryPacket(model::packets::LinkLayerPacketView 
     return;
   }
 
-  auto inquiry = model::packets::InquiryView::Create(incoming);
-  ASSERT(inquiry.IsValid());
+  auto inquiry = model::packets::InquiryView::Decode(incoming);
+  ASSERT(inquiry.has_value());
 
   Address peer = incoming.GetSourceAddress();
-  uint8_t lap = inquiry.GetLap();
+  uint8_t lap = inquiry->GetLap();
 
   // Filter out inquiry packets with IAC not present in the
   // list Current_IAC_LAP.
@@ -1776,97 +1771,97 @@ void BrEdrController::IncomingInquiryPacket(model::packets::LinkLayerPacketView 
     return;
   }
 
-  switch (inquiry.GetInquiryType()) {
+  switch (inquiry->GetInquiryType()) {
     case (model::packets::InquiryType::STANDARD): {
-      SendLinkLayerPacket(model::packets::InquiryResponseBuilder::Create(
+      SendLinkLayerPacket(model::packets::InquiryResponseBuilder(
               GetAddress(), peer, static_cast<uint8_t>(page_scan_repetition_mode_),
               class_of_device_, GetClockOffset()));
     } break;
     case (model::packets::InquiryType::RSSI): {
-      SendLinkLayerPacket(model::packets::InquiryResponseWithRssiBuilder::Create(
+      SendLinkLayerPacket(model::packets::InquiryResponseWithRssiBuilder(
               GetAddress(), peer, static_cast<uint8_t>(page_scan_repetition_mode_),
               class_of_device_, GetClockOffset(), rssi));
     } break;
     case (model::packets::InquiryType::EXTENDED): {
-      SendLinkLayerPacket(model::packets::ExtendedInquiryResponseBuilder::Create(
+      SendLinkLayerPacket(model::packets::ExtendedInquiryResponseBuilder(
               GetAddress(), peer, static_cast<uint8_t>(page_scan_repetition_mode_),
               class_of_device_, GetClockOffset(), rssi, extended_inquiry_response_));
     } break;
     default:
-      WARNING(id_, "Unhandled Incoming Inquiry of type {}", static_cast<int>(inquiry.GetType()));
+      WARNING(id_, "Unhandled Incoming Inquiry of type {}", static_cast<int>(inquiry->GetType()));
       return;
   }
   // TODO: Send an Inquiry Response Notification Event 7.7.74
 }
 
 void BrEdrController::IncomingInquiryResponsePacket(model::packets::LinkLayerPacketView incoming) {
-  auto basic_inquiry_response = model::packets::BasicInquiryResponseView::Create(incoming);
-  ASSERT(basic_inquiry_response.IsValid());
+  auto basic_inquiry_response = model::packets::BasicInquiryResponseView::Decode(incoming);
+  ASSERT(basic_inquiry_response.has_value());
   std::vector<uint8_t> eir;
 
-  switch (basic_inquiry_response.GetInquiryType()) {
+  switch (basic_inquiry_response->GetInquiryType()) {
     case (model::packets::InquiryType::STANDARD): {
       // TODO: Support multiple inquiries in the same packet.
-      auto inquiry_response = model::packets::InquiryResponseView::Create(basic_inquiry_response);
-      ASSERT(inquiry_response.IsValid());
+      auto inquiry_response = model::packets::InquiryResponseView::Decode(*basic_inquiry_response);
+      ASSERT(inquiry_response.has_value());
 
       auto page_scan_repetition_mode =
-              (bluetooth::hci::PageScanRepetitionMode)inquiry_response.GetPageScanRepetitionMode();
+              (bluetooth::hci::PageScanRepetitionMode)inquiry_response->GetPageScanRepetitionMode();
 
       std::vector<bluetooth::hci::InquiryResponse> responses;
       responses.emplace_back();
-      responses.back().bd_addr_ = inquiry_response.GetSourceAddress();
+      responses.back().bd_addr_ = inquiry_response->GetSourceAddress();
       responses.back().page_scan_repetition_mode_ = page_scan_repetition_mode;
-      responses.back().class_of_device_ = inquiry_response.GetClassOfDevice();
-      responses.back().clock_offset_ = inquiry_response.GetClockOffset();
+      responses.back().class_of_device_ = inquiry_response->GetClassOfDevice();
+      responses.back().clock_offset_ = inquiry_response->GetClockOffset();
       if (IsEventUnmasked(EventCode::INQUIRY_RESULT)) {
-        send_event_(bluetooth::hci::InquiryResultBuilder::Create(responses));
+        send_event_(bluetooth::hci::InquiryResultBuilder(responses));
       }
     } break;
 
     case (model::packets::InquiryType::RSSI): {
       auto inquiry_response =
-              model::packets::InquiryResponseWithRssiView::Create(basic_inquiry_response);
-      ASSERT(inquiry_response.IsValid());
+              model::packets::InquiryResponseWithRssiView::Decode(*basic_inquiry_response);
+      ASSERT(inquiry_response.has_value());
 
       auto page_scan_repetition_mode =
-              (bluetooth::hci::PageScanRepetitionMode)inquiry_response.GetPageScanRepetitionMode();
+              (bluetooth::hci::PageScanRepetitionMode)inquiry_response->GetPageScanRepetitionMode();
 
       std::vector<bluetooth::hci::InquiryResponseWithRssi> responses;
       responses.emplace_back();
-      responses.back().address_ = inquiry_response.GetSourceAddress();
+      responses.back().address_ = inquiry_response->GetSourceAddress();
       responses.back().page_scan_repetition_mode_ = page_scan_repetition_mode;
-      responses.back().class_of_device_ = inquiry_response.GetClassOfDevice();
-      responses.back().clock_offset_ = inquiry_response.GetClockOffset();
-      responses.back().rssi_ = inquiry_response.GetRssi();
+      responses.back().class_of_device_ = inquiry_response->GetClassOfDevice();
+      responses.back().clock_offset_ = inquiry_response->GetClockOffset();
+      responses.back().rssi_ = inquiry_response->GetRssi();
       if (IsEventUnmasked(EventCode::INQUIRY_RESULT_WITH_RSSI)) {
-        send_event_(bluetooth::hci::InquiryResultWithRssiBuilder::Create(responses));
+        send_event_(bluetooth::hci::InquiryResultWithRssiBuilder(responses));
       }
     } break;
 
     case (model::packets::InquiryType::EXTENDED): {
       auto inquiry_response =
-              model::packets::ExtendedInquiryResponseView::Create(basic_inquiry_response);
-      ASSERT(inquiry_response.IsValid());
+              model::packets::ExtendedInquiryResponseView::Decode(*basic_inquiry_response);
+      ASSERT(inquiry_response.has_value());
 
-      send_event_(bluetooth::hci::ExtendedInquiryResultBuilder::Create(
-              inquiry_response.GetSourceAddress(),
+      send_event_(bluetooth::hci::ExtendedInquiryResultBuilder(
+              inquiry_response->GetSourceAddress(),
               static_cast<bluetooth::hci::PageScanRepetitionMode>(
-                      inquiry_response.GetPageScanRepetitionMode()),
-              inquiry_response.GetClassOfDevice(), inquiry_response.GetClockOffset(),
-              inquiry_response.GetRssi(), inquiry_response.GetExtendedInquiryResponse()));
+                      inquiry_response->GetPageScanRepetitionMode()),
+              inquiry_response->GetClassOfDevice(), inquiry_response->GetClockOffset(),
+              inquiry_response->GetRssi(), inquiry_response->GetExtendedInquiryResponse()));
     } break;
 
     default:
       WARNING(id_, "Unhandled Incoming Inquiry Response of type {}",
-              static_cast<int>(basic_inquiry_response.GetInquiryType()));
+              static_cast<int>(basic_inquiry_response->GetInquiryType()));
   }
 }
 
 void BrEdrController::IncomingScoConnectionRequest(model::packets::LinkLayerPacketView incoming) {
   Address address = incoming.GetSourceAddress();
-  auto request = model::packets::ScoConnectionRequestView::Create(incoming);
-  ASSERT(request.IsValid());
+  auto request = model::packets::ScoConnectionRequestView::Decode(incoming);
+  ASSERT(request.has_value());
 
   INFO(id_, "Received eSCO connection request from {}", address);
 
@@ -1878,7 +1873,7 @@ void BrEdrController::IncomingScoConnectionRequest(model::packets::LinkLayerPack
          "an eSCO connection already exist with this device",
          address);
 
-    SendLinkLayerPacket(model::packets::ScoConnectionResponseBuilder::Create(
+    SendLinkLayerPacket(model::packets::ScoConnectionResponseBuilder(
             GetAddress(), address, (uint8_t)ErrorCode::SYNCHRONOUS_CONNECTION_LIMIT_EXCEEDED, 0, 0,
             0, 0, 0, 0));
     return;
@@ -1886,9 +1881,9 @@ void BrEdrController::IncomingScoConnectionRequest(model::packets::LinkLayerPack
 
   // Create local connection context.
   ScoConnectionParameters connection_parameters = {
-          request.GetTransmitBandwidth(),    request.GetReceiveBandwidth(),
-          request.GetMaxLatency(),           request.GetVoiceSetting(),
-          request.GetRetransmissionEffort(), request.GetPacketType()};
+          request->GetTransmitBandwidth(),    request->GetReceiveBandwidth(),
+          request->GetMaxLatency(),           request->GetVoiceSetting(),
+          request->GetRetransmissionEffort(), request->GetPacketType()};
 
   bool extended = connection_parameters.IsExtended();
   connections_.CreateScoConnection(address, connection_parameters,
@@ -1897,17 +1892,17 @@ void BrEdrController::IncomingScoConnectionRequest(model::packets::LinkLayerPack
                                    ScoDatapath::NORMAL);
 
   // Send connection request event and wait for Accept or Reject command.
-  send_event_(bluetooth::hci::ConnectionRequestBuilder::Create(
-          address, request.GetClassOfDevice(),
+  send_event_(bluetooth::hci::ConnectionRequestBuilder(
+          address, request->GetClassOfDevice(),
           extended ? bluetooth::hci::ConnectionRequestLinkType::ESCO
                    : bluetooth::hci::ConnectionRequestLinkType::SCO));
 }
 
 void BrEdrController::IncomingScoConnectionResponse(model::packets::LinkLayerPacketView incoming) {
   Address address = incoming.GetSourceAddress();
-  auto response = model::packets::ScoConnectionResponseView::Create(incoming);
-  ASSERT(response.IsValid());
-  auto status = ErrorCode(response.GetStatus());
+  auto response = model::packets::ScoConnectionResponseView::Decode(incoming);
+  ASSERT(response.has_value());
+  auto status = ErrorCode(response->GetStatus());
   auto sco_connection_handle = connections_.GetScoConnectionHandle(address);
   bool is_legacy = connections_.IsLegacyScoConnection(address);
 
@@ -1920,13 +1915,13 @@ void BrEdrController::IncomingScoConnectionResponse(model::packets::LinkLayerPac
        static_cast<unsigned>(status), incoming.GetSourceAddress());
 
   if (status == ErrorCode::SUCCESS) {
-    bool extended = response.GetExtended();
+    bool extended = response->GetExtended();
     ScoLinkParameters link_parameters = {
-            response.GetTransmissionInterval(),
-            response.GetRetransmissionWindow(),
-            response.GetRxPacketLength(),
-            response.GetTxPacketLength(),
-            response.GetAirMode(),
+            response->GetTransmissionInterval(),
+            response->GetRetransmissionWindow(),
+            response->GetRxPacketLength(),
+            response->GetTxPacketLength(),
+            response->GetAirMode(),
             extended,
     };
 
@@ -1935,28 +1930,28 @@ void BrEdrController::IncomingScoConnectionResponse(model::packets::LinkLayerPac
     });
 
     if (is_legacy) {
-      send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
+      send_event_(bluetooth::hci::ConnectionCompleteBuilder(
               ErrorCode::SUCCESS, *sco_connection_handle, address, bluetooth::hci::LinkType::SCO,
               bluetooth::hci::Enable::DISABLED));
     } else {
-      send_event_(bluetooth::hci::SynchronousConnectionCompleteBuilder::Create(
+      send_event_(bluetooth::hci::SynchronousConnectionCompleteBuilder(
               ErrorCode::SUCCESS, *sco_connection_handle, address,
               extended ? bluetooth::hci::ScoLinkType::ESCO : bluetooth::hci::ScoLinkType::SCO,
-              extended ? response.GetTransmissionInterval() : 0,
-              extended ? response.GetRetransmissionWindow() : 0,
-              extended ? response.GetRxPacketLength() : 0,
-              extended ? response.GetTxPacketLength() : 0,
-              bluetooth::hci::ScoAirMode(response.GetAirMode())));
+              extended ? response->GetTransmissionInterval() : 0,
+              extended ? response->GetRetransmissionWindow() : 0,
+              extended ? response->GetRxPacketLength() : 0,
+              extended ? response->GetTxPacketLength() : 0,
+              bluetooth::hci::ScoAirMode(response->GetAirMode())));
     }
   } else {
     connections_.CancelPendingScoConnection(address);
     if (is_legacy) {
-      send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
+      send_event_(bluetooth::hci::ConnectionCompleteBuilder(
               status, 0, address, bluetooth::hci::LinkType::SCO, bluetooth::hci::Enable::DISABLED));
     } else {
       ScoConnectionParameters connection_parameters =
               connections_.GetScoConnectionParameters(address);
-      send_event_(bluetooth::hci::SynchronousConnectionCompleteBuilder::Create(
+      send_event_(bluetooth::hci::SynchronousConnectionCompleteBuilder(
               status, 0, address,
               connection_parameters.IsExtended() ? bluetooth::hci::ScoLinkType::ESCO
                                                  : bluetooth::hci::ScoLinkType::SCO,
@@ -1967,9 +1962,9 @@ void BrEdrController::IncomingScoConnectionResponse(model::packets::LinkLayerPac
 
 void BrEdrController::IncomingScoDisconnect(model::packets::LinkLayerPacketView incoming) {
   Address address = incoming.GetSourceAddress();
-  auto request = model::packets::ScoDisconnectView::Create(incoming);
-  ASSERT(request.IsValid());
-  auto reason = request.GetReason();
+  auto request = model::packets::ScoDisconnectView::Decode(incoming);
+  ASSERT(request.has_value());
+  auto reason = request->GetReason();
   auto handle = connections_.GetScoConnectionHandle(address);
 
   INFO(id_,
@@ -1985,10 +1980,9 @@ void BrEdrController::IncomingScoDisconnect(model::packets::LinkLayerPacketView 
 
 void BrEdrController::IncomingLmpPacket(model::packets::LinkLayerPacketView incoming) {
   Address address = incoming.GetSourceAddress();
-  auto request = model::packets::LmpView::Create(incoming);
-  ASSERT(request.IsValid());
-  auto payload = request.GetPayload();
-  auto packet = std::vector(payload.begin(), payload.end());
+  auto request = model::packets::LmpView::Decode(incoming);
+  ASSERT(request.has_value());
+  auto packet = request->GetPayload().bytes();
 
   ASSERT(link_manager_ingest_lmp(lm_.get(), reinterpret_cast<uint8_t (*)[6]>(address.data()),
                                  packet.data(), packet.size()));
@@ -2008,10 +2002,9 @@ void BrEdrController::HandleAcl(bluetooth::hci::AclView acl) {
   if (connections_.HasAclHandle(connection_handle)) {
     // Classic ACL connection.
     auto& connection = connections_.GetAclConnection(connection_handle);
-    auto acl_payload = acl.GetPayload();
-    auto acl_packet = model::packets::AclBuilder::Create(
+    auto acl_packet = model::packets::AclBuilder(
             connection.own_address, connection.address, static_cast<uint8_t>(pb_flag),
-            static_cast<uint8_t>(bc_flag), std::vector(acl_payload.begin(), acl_payload.end()));
+            static_cast<uint8_t>(bc_flag), acl.GetPayload().bytes());
     SendLinkLayerPacket(std::move(acl_packet));
 
   } else {
@@ -2023,7 +2016,7 @@ void BrEdrController::HandleAcl(bluetooth::hci::AclView acl) {
   // Send immediate acknowledgment for the ACL packet.
   // We don't really have a transmission queue in the controller.
   ScheduleTask(kNoDelayMs, [this, connection_handle]() {
-    send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder::Create(
+    send_event_(bluetooth::hci::NumberOfCompletedPacketsBuilder(
             {bluetooth::hci::CompletedPackets(connection_handle, 1)}));
   });
 }
@@ -2034,8 +2027,8 @@ void BrEdrController::IncomingPagePacket(model::packets::LinkLayerPacketView inc
   }
 
   auto bd_addr = incoming.GetSourceAddress();
-  auto page = model::packets::PageView::Create(incoming);
-  ASSERT(page.IsValid());
+  auto page = model::packets::PageView::Decode(incoming);
+  ASSERT(page.has_value());
 
   // [HCI] 7.3.3 Set Event Filter command
   // If the Auto_Accept_Flag is off and the Host has masked the
@@ -2046,7 +2039,7 @@ void BrEdrController::IncomingPagePacket(model::packets::LinkLayerPacketView inc
          "rejecting connection request from {} because the HCI_Connection_Request"
          " event is masked by the Host",
          bd_addr);
-    SendLinkLayerPacket(model::packets::PageRejectBuilder::Create(
+    SendLinkLayerPacket(model::packets::PageRejectBuilder(
             GetAddress(), bd_addr, static_cast<uint8_t>(ErrorCode::CONNECTION_TIMEOUT)));
     return;
   }
@@ -2068,17 +2061,17 @@ void BrEdrController::IncomingPagePacket(model::packets::LinkLayerPacketView inc
   page_scan_ = PageScanState{
           .bd_addr = bd_addr,
           .authentication_required = authentication_enable_ == AuthenticationEnable::REQUIRED,
-          .allow_role_switch = page.GetAllowRoleSwitch(),
+          .allow_role_switch = page->GetAllowRoleSwitch(),
   };
 
-  send_event_(bluetooth::hci::ConnectionRequestBuilder::Create(
-          bd_addr, page.GetClassOfDevice(), bluetooth::hci::ConnectionRequestLinkType::ACL));
+  send_event_(bluetooth::hci::ConnectionRequestBuilder(
+          bd_addr, page->GetClassOfDevice(), bluetooth::hci::ConnectionRequestLinkType::ACL));
 }
 
 void BrEdrController::IncomingPageRejectPacket(model::packets::LinkLayerPacketView incoming) {
   auto bd_addr = incoming.GetSourceAddress();
-  auto reject = model::packets::PageRejectView::Create(incoming);
-  ASSERT(reject.IsValid());
+  auto reject = model::packets::PageRejectView::Decode(incoming);
+  ASSERT(reject.has_value());
 
   if (!page_.has_value() || page_->bd_addr != bd_addr) {
     INFO(id_,
@@ -2091,16 +2084,16 @@ void BrEdrController::IncomingPageRejectPacket(model::packets::LinkLayerPacketVi
   page_ = {};
 
   if (IsEventUnmasked(EventCode::CONNECTION_COMPLETE)) {
-    send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
-            static_cast<ErrorCode>(reject.GetReason()), 0, bd_addr, bluetooth::hci::LinkType::ACL,
+    send_event_(bluetooth::hci::ConnectionCompleteBuilder(
+            static_cast<ErrorCode>(reject->GetReason()), 0, bd_addr, bluetooth::hci::LinkType::ACL,
             bluetooth::hci::Enable::DISABLED));
   }
 }
 
 void BrEdrController::IncomingPageResponsePacket(model::packets::LinkLayerPacketView incoming) {
   auto bd_addr = incoming.GetSourceAddress();
-  auto response = model::packets::PageResponseView::Create(incoming);
-  ASSERT(response.IsValid());
+  auto response = model::packets::PageResponseView::Decode(incoming);
+  ASSERT(response.has_value());
 
   if (!page_.has_value() || page_->bd_addr != bd_addr) {
     INFO(id_,
@@ -2113,7 +2106,7 @@ void BrEdrController::IncomingPageResponsePacket(model::packets::LinkLayerPacket
 
   uint16_t connection_handle = connections_.CreateConnection(bd_addr, GetAddress());
 
-  bluetooth::hci::Role role = page_->allow_role_switch && response.GetTryRoleSwitch()
+  bluetooth::hci::Role role = page_->allow_role_switch && response->GetTryRoleSwitch()
                                       ? bluetooth::hci::Role::PERIPHERAL
                                       : bluetooth::hci::Role::CENTRAL;
 
@@ -2129,13 +2122,13 @@ void BrEdrController::IncomingPageResponsePacket(model::packets::LinkLayerPacket
   // event on the initiator side if accepted; the event is sent before the
   // HCI Connection Complete event.
   if (role == bluetooth::hci::Role::PERIPHERAL && IsEventUnmasked(EventCode::ROLE_CHANGE)) {
-    send_event_(bluetooth::hci::RoleChangeBuilder::Create(ErrorCode::SUCCESS, bd_addr, role));
+    send_event_(bluetooth::hci::RoleChangeBuilder(ErrorCode::SUCCESS, bd_addr, role));
   }
 
   if (IsEventUnmasked(EventCode::CONNECTION_COMPLETE)) {
-    send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
-            ErrorCode::SUCCESS, connection_handle, bd_addr, bluetooth::hci::LinkType::ACL,
-            bluetooth::hci::Enable::DISABLED));
+    send_event_(bluetooth::hci::ConnectionCompleteBuilder(ErrorCode::SUCCESS, connection_handle,
+                                                          bd_addr, bluetooth::hci::LinkType::ACL,
+                                                          bluetooth::hci::Enable::DISABLED));
   }
 }
 
@@ -2150,24 +2143,15 @@ void BrEdrController::Close() {
   DisconnectAll(ErrorCode::REMOTE_DEVICE_TERMINATED_CONNECTION_POWER_OFF);
 }
 
-void BrEdrController::RegisterEventChannel(
-        const std::function<void(std::shared_ptr<bluetooth::hci::EventBuilder>)>& send_event) {
+void BrEdrController::RegisterEventChannel(PacketSink<> const& send_event) {
   send_event_ = send_event;
 }
 
-void BrEdrController::RegisterAclChannel(
-        const std::function<void(std::shared_ptr<bluetooth::hci::AclBuilder>)>& send_acl) {
-  send_acl_ = send_acl;
-}
+void BrEdrController::RegisterAclChannel(PacketSink<> const& send_acl) { send_acl_ = send_acl; }
 
-void BrEdrController::RegisterScoChannel(
-        const std::function<void(std::shared_ptr<bluetooth::hci::ScoBuilder>)>& send_sco) {
-  send_sco_ = send_sco;
-}
+void BrEdrController::RegisterScoChannel(PacketSink<> const& send_sco) { send_sco_ = send_sco; }
 
-void BrEdrController::RegisterRemoteChannel(
-        const std::function<void(std::shared_ptr<model::packets::LinkLayerPacketBuilder>, Phy::Type,
-                                 int8_t)>& send_to_remote) {
+void BrEdrController::RegisterRemoteChannel(PacketSink<Phy::Type, int8_t> const& send_to_remote) {
   send_to_remote_ = send_to_remote;
 }
 
@@ -2192,24 +2176,23 @@ void BrEdrController::WriteCurrentIacLap(std::vector<bluetooth::hci::Lap> iac_la
 
 void BrEdrController::RejectPeripheralConnection(const Address& addr, uint8_t reason) {
   INFO(id_, "Sending page reject to {} (reason 0x{:02x})", addr, reason);
-  SendLinkLayerPacket(model::packets::PageRejectBuilder::Create(GetAddress(), addr, reason));
+  SendLinkLayerPacket(model::packets::PageRejectBuilder(GetAddress(), addr, reason));
 
   if (page_scan_.has_value() && page_scan_->bd_addr == addr) {
     page_scan_ = {};
   }
 
   if (IsEventUnmasked(EventCode::CONNECTION_COMPLETE)) {
-    send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
-            static_cast<ErrorCode>(reason), 0xeff, addr, bluetooth::hci::LinkType::ACL,
-            bluetooth::hci::Enable::DISABLED));
+    send_event_(bluetooth::hci::ConnectionCompleteBuilder(static_cast<ErrorCode>(reason), 0xeff,
+                                                          addr, bluetooth::hci::LinkType::ACL,
+                                                          bluetooth::hci::Enable::DISABLED));
   }
 }
 
 void BrEdrController::SendDisconnectionCompleteEvent(uint16_t handle, ErrorCode reason) {
   if (IsEventUnmasked(EventCode::DISCONNECTION_COMPLETE)) {
     ScheduleTask(kNoDelayMs, [this, handle, reason]() {
-      send_event_(bluetooth::hci::DisconnectionCompleteBuilder::Create(ErrorCode::SUCCESS, handle,
-                                                                       reason));
+      send_event_(bluetooth::hci::DisconnectionCompleteBuilder(ErrorCode::SUCCESS, handle, reason));
     });
   }
 }
@@ -2223,8 +2206,8 @@ ErrorCode BrEdrController::CentralLinkKey(uint8_t /* key_flag */) {
 void BrEdrController::IncomingRoleSwitchRequest(model::packets::LinkLayerPacketView incoming) {
   auto bd_addr = incoming.GetSourceAddress();
   auto connection_handle = connections_.GetAclConnectionHandle(bd_addr);
-  auto switch_req = model::packets::RoleSwitchRequestView::Create(incoming);
-  ASSERT(switch_req.IsValid());
+  auto switch_req = model::packets::RoleSwitchRequestView::Decode(incoming);
+  ASSERT(switch_req.has_value());
 
   if (!connection_handle.has_value()) {
     INFO(id_, "ignoring Switch Request received on unknown connection");
@@ -2235,11 +2218,11 @@ void BrEdrController::IncomingRoleSwitchRequest(model::packets::LinkLayerPacketV
 
   if (!connection.IsRoleSwitchEnabled()) {
     INFO(id_, "role switch disabled by local link policy settings");
-    SendLinkLayerPacket(model::packets::RoleSwitchResponseBuilder::Create(
+    SendLinkLayerPacket(model::packets::RoleSwitchResponseBuilder(
             GetAddress(), bd_addr, static_cast<uint8_t>(ErrorCode::ROLE_CHANGE_NOT_ALLOWED)));
   } else {
     INFO(id_, "role switch request accepted by local device");
-    SendLinkLayerPacket(model::packets::RoleSwitchResponseBuilder::Create(
+    SendLinkLayerPacket(model::packets::RoleSwitchResponseBuilder(
             GetAddress(), bd_addr, static_cast<uint8_t>(ErrorCode::SUCCESS)));
 
     bluetooth::hci::Role new_role = connection.GetRole() == bluetooth::hci::Role::CENTRAL
@@ -2250,8 +2233,7 @@ void BrEdrController::IncomingRoleSwitchRequest(model::packets::LinkLayerPacketV
 
     if (IsEventUnmasked(EventCode::ROLE_CHANGE)) {
       ScheduleTask(kNoDelayMs, [this, bd_addr, new_role]() {
-        send_event_(
-                bluetooth::hci::RoleChangeBuilder::Create(ErrorCode::SUCCESS, bd_addr, new_role));
+        send_event_(bluetooth::hci::RoleChangeBuilder(ErrorCode::SUCCESS, bd_addr, new_role));
       });
     }
   }
@@ -2260,8 +2242,8 @@ void BrEdrController::IncomingRoleSwitchRequest(model::packets::LinkLayerPacketV
 void BrEdrController::IncomingRoleSwitchResponse(model::packets::LinkLayerPacketView incoming) {
   auto bd_addr = incoming.GetSourceAddress();
   auto connection_handle = connections_.GetAclConnectionHandle(bd_addr);
-  auto switch_rsp = model::packets::RoleSwitchResponseView::Create(incoming);
-  ASSERT(switch_rsp.IsValid());
+  auto switch_rsp = model::packets::RoleSwitchResponseView::Decode(incoming);
+  ASSERT(switch_rsp.has_value());
 
   if (!connection_handle.has_value()) {
     INFO(id_, "ignoring Switch Response received on unknown connection");
@@ -2269,7 +2251,7 @@ void BrEdrController::IncomingRoleSwitchResponse(model::packets::LinkLayerPacket
   }
 
   AclConnection& connection = connections_.GetAclConnection(*connection_handle);
-  ErrorCode status = ErrorCode(switch_rsp.GetStatus());
+  ErrorCode status = ErrorCode(switch_rsp->GetStatus());
   bluetooth::hci::Role new_role = status != ErrorCode::SUCCESS ? connection.GetRole()
                                   : connection.GetRole() == bluetooth::hci::Role::CENTRAL
                                           ? bluetooth::hci::Role::PERIPHERAL
@@ -2279,7 +2261,7 @@ void BrEdrController::IncomingRoleSwitchResponse(model::packets::LinkLayerPacket
 
   if (IsEventUnmasked(EventCode::ROLE_CHANGE)) {
     ScheduleTask(kNoDelayMs, [this, status, bd_addr, new_role]() {
-      send_event_(bluetooth::hci::RoleChangeBuilder::Create(status, bd_addr, new_role));
+      send_event_(bluetooth::hci::RoleChangeBuilder(status, bd_addr, new_role));
     });
   }
 }
@@ -2297,22 +2279,22 @@ void BrEdrController::IncomingSniffReq(model::packets::LinkLayerPacketView incom
 
   if (connection.GetMode() != AclConnectionState::kSniffMode && !connection.IsSniffModeEnabled()) {
     INFO(id_, "sniff mode disabled by local link policy settings");
-    SendLinkLayerPacket(model::packets::SniffRspBuilder::Create(
+    SendLinkLayerPacket(model::packets::SniffRspBuilder(
             GetAddress(), bd_addr, static_cast<uint8_t>(ErrorCode::COMMAND_DISALLOWED), 0));
     return;
   }
 
-  auto sniff_req = model::packets::SniffReqView::Create(incoming);
-  ASSERT(sniff_req.IsValid());
+  auto sniff_req = model::packets::SniffReqView::Decode(incoming);
+  ASSERT(sniff_req.has_value());
 
-  auto interval = sniff_req.GetTSniff();
+  auto interval = sniff_req->GetTSniff();
 
-  SendLinkLayerPacket(model::packets::SniffRspBuilder::Create(
+  SendLinkLayerPacket(model::packets::SniffRspBuilder(
           GetAddress(), bd_addr, static_cast<uint8_t>(ErrorCode::SUCCESS), interval));
 
   if (IsEventUnmasked(EventCode::MODE_CHANGE)) {
-    send_event_(bluetooth::hci::ModeChangeBuilder::Create(ErrorCode::SUCCESS, *connection_handle,
-                                                          bluetooth::hci::Mode::SNIFF, interval));
+    send_event_(bluetooth::hci::ModeChangeBuilder(ErrorCode::SUCCESS, *connection_handle,
+                                                  bluetooth::hci::Mode::SNIFF, interval));
   }
   connection.SetMode(AclConnectionState::kSniffMode);
   connection.SetSniffInterval(interval);
@@ -2327,10 +2309,10 @@ void BrEdrController::IncomingSniffRsp(model::packets::LinkLayerPacketView incom
     return;
   }
 
-  auto sniff_rsp = model::packets::SniffRspView::Create(incoming);
-  ASSERT(sniff_rsp.IsValid());
+  auto sniff_rsp = model::packets::SniffRspView::Decode(incoming);
+  ASSERT(sniff_rsp.has_value());
 
-  auto status = ErrorCode(sniff_rsp.GetStatus());
+  auto status = ErrorCode(sniff_rsp->GetStatus());
 
   if (status != ErrorCode::SUCCESS) {
     DEBUG(id_, "Sniff Rsp failed with status: {}, connection_handle: {}", static_cast<int>(status),
@@ -2340,20 +2322,20 @@ void BrEdrController::IncomingSniffRsp(model::packets::LinkLayerPacketView incom
       bluetooth::hci::Mode current_mode = connection.GetMode() == AclConnectionState::kSniffMode
                                                   ? bluetooth::hci::Mode::SNIFF
                                                   : bluetooth::hci::Mode::ACTIVE;
-      send_event_(bluetooth::hci::ModeChangeBuilder::Create(
-              status, *connection_handle, current_mode, connection.GetSniffInterval()));
+      send_event_(bluetooth::hci::ModeChangeBuilder(status, *connection_handle, current_mode,
+                                                    connection.GetSniffInterval()));
     }
     return;
   }
 
   if (IsEventUnmasked(EventCode::MODE_CHANGE)) {
-    send_event_(bluetooth::hci::ModeChangeBuilder::Create(
-            status, *connection_handle, bluetooth::hci::Mode::SNIFF, sniff_rsp.GetInterval()));
+    send_event_(bluetooth::hci::ModeChangeBuilder(
+            status, *connection_handle, bluetooth::hci::Mode::SNIFF, sniff_rsp->GetInterval()));
   }
 
   auto& connection = connections_.GetAclConnection(*connection_handle);
   connection.SetMode(AclConnectionState::kSniffMode);
-  connection.SetSniffInterval(sniff_rsp.GetInterval());
+  connection.SetSniffInterval(sniff_rsp->GetInterval());
 }
 
 void BrEdrController::IncomingUnsniffReq(model::packets::LinkLayerPacketView incoming) {
@@ -2368,17 +2350,17 @@ void BrEdrController::IncomingUnsniffReq(model::packets::LinkLayerPacketView inc
   auto& connection = connections_.GetAclConnection(*connection_handle);
 
   if (connection.GetMode() != AclConnectionState::kSniffMode) {
-    SendLinkLayerPacket(model::packets::UnsniffRspBuilder::Create(
+    SendLinkLayerPacket(model::packets::UnsniffRspBuilder(
             GetAddress(), bd_addr, static_cast<uint8_t>(ErrorCode::COMMAND_DISALLOWED)));
     return;
   }
 
-  SendLinkLayerPacket(model::packets::UnsniffRspBuilder::Create(
-          GetAddress(), bd_addr, static_cast<uint8_t>(ErrorCode::SUCCESS)));
+  SendLinkLayerPacket(model::packets::UnsniffRspBuilder(GetAddress(), bd_addr,
+                                                        static_cast<uint8_t>(ErrorCode::SUCCESS)));
 
   if (IsEventUnmasked(EventCode::MODE_CHANGE)) {
-    send_event_(bluetooth::hci::ModeChangeBuilder::Create(ErrorCode::SUCCESS, *connection_handle,
-                                                          bluetooth::hci::Mode::ACTIVE, 0));
+    send_event_(bluetooth::hci::ModeChangeBuilder(ErrorCode::SUCCESS, *connection_handle,
+                                                  bluetooth::hci::Mode::ACTIVE, 0));
   }
 
   connection.SetMode(AclConnectionState::kActiveMode);
@@ -2393,10 +2375,10 @@ void BrEdrController::IncomingUnsniffRsp(model::packets::LinkLayerPacketView inc
     return;
   }
 
-  auto unsniff_rsp = model::packets::UnsniffRspView::Create(incoming);
-  ASSERT(unsniff_rsp.IsValid());
+  auto unsniff_rsp = model::packets::UnsniffRspView::Decode(incoming);
+  ASSERT(unsniff_rsp.has_value());
 
-  auto status = ErrorCode(unsniff_rsp.GetStatus());
+  auto status = ErrorCode(unsniff_rsp->GetStatus());
 
   if (status != ErrorCode::SUCCESS) {
     DEBUG(id_, "UnsniffRsp failed with status: {}, connection_handle: {}", static_cast<int>(status),
@@ -2404,16 +2386,16 @@ void BrEdrController::IncomingUnsniffRsp(model::packets::LinkLayerPacketView inc
     if (IsEventUnmasked(EventCode::MODE_CHANGE)) {
       // The link remains in Sniff mode: report the current sniff interval.
       const auto& connection = connections_.GetAclConnection(*connection_handle);
-      send_event_(bluetooth::hci::ModeChangeBuilder::Create(status, *connection_handle,
-                                                            bluetooth::hci::Mode::SNIFF,
-                                                            connection.GetSniffInterval()));
+      send_event_(bluetooth::hci::ModeChangeBuilder(status, *connection_handle,
+                                                    bluetooth::hci::Mode::SNIFF,
+                                                    connection.GetSniffInterval()));
     }
     return;
   }
 
   if (IsEventUnmasked(EventCode::MODE_CHANGE)) {
-    send_event_(bluetooth::hci::ModeChangeBuilder::Create(status, *connection_handle,
-                                                          bluetooth::hci::Mode::ACTIVE, 0));
+    send_event_(bluetooth::hci::ModeChangeBuilder(status, *connection_handle,
+                                                  bluetooth::hci::Mode::ACTIVE, 0));
   }
 
   auto& connection = connections_.GetAclConnection(*connection_handle);
@@ -2444,13 +2426,13 @@ bool BrEdrController::HasAclConnection(uint16_t connection_handle) {
 
 void BrEdrController::DisconnectAll(ErrorCode reason) {
   for (auto connection_handle : connections_.GetScoHandles()) {
-    SendLinkLayerPacket(model::packets::ScoDisconnectBuilder::Create(
+    SendLinkLayerPacket(model::packets::ScoDisconnectBuilder(
             GetAddress(), connections_.GetScoAddress(connection_handle),
             static_cast<uint8_t>(reason)));
   }
   for (auto connection_handle : connections_.GetAclHandles()) {
     auto const& connection = connections_.GetAclConnection(connection_handle);
-    SendLinkLayerPacket(model::packets::DisconnectBuilder::Create(
+    SendLinkLayerPacket(model::packets::DisconnectBuilder(
             connection.own_address, connection.address, static_cast<uint8_t>(reason)));
   }
 }
@@ -2462,7 +2444,7 @@ void BrEdrController::Paging() {
   if (page_.has_value() && now >= page_->page_timeout) {
     INFO("page timeout triggered for connection with {}", page_->bd_addr.ToString());
 
-    send_event_(bluetooth::hci::ConnectionCompleteBuilder::Create(
+    send_event_(bluetooth::hci::ConnectionCompleteBuilder(
             ErrorCode::PAGE_TIMEOUT, 0, page_->bd_addr, bluetooth::hci::LinkType::ACL,
             bluetooth::hci::Enable::DISABLED));
 
@@ -2475,8 +2457,8 @@ void BrEdrController::Paging() {
   // being established (i.e. two hosts initiated a connection simultaneously).
   if (page_.has_value() && now >= page_->next_page_event &&
       !(page_scan_.has_value() && page_scan_->bd_addr == page_->bd_addr)) {
-    SendLinkLayerPacket(model::packets::PageBuilder::Create(
-            GetAddress(), page_->bd_addr, class_of_device_, page_->allow_role_switch));
+    SendLinkLayerPacket(model::packets::PageBuilder(GetAddress(), page_->bd_addr, class_of_device_,
+                                                    page_->allow_role_switch));
     page_->next_page_event = now + kPageInterval;
   }
 }
@@ -2493,7 +2475,7 @@ void BrEdrController::Inquiry() {
     INFO("inquiry timeout triggered");
 
     if (IsEventUnmasked(EventCode::INQUIRY_COMPLETE)) {
-      send_event_(bluetooth::hci::InquiryCompleteBuilder::Create(ErrorCode::SUCCESS));
+      send_event_(bluetooth::hci::InquiryCompleteBuilder(ErrorCode::SUCCESS));
     }
 
     inquiry_ = {};
@@ -2502,8 +2484,8 @@ void BrEdrController::Inquiry() {
 
   // Send an Inquiry packet to the peer when an inquiry interval has passed.
   if (inquiry_.has_value() && now >= inquiry_->next_inquiry_event) {
-    SendLinkLayerPacket(model::packets::InquiryBuilder::Create(GetAddress(), Address::kEmpty,
-                                                               inquiry_mode_, inquiry_->lap));
+    SendLinkLayerPacket(model::packets::InquiryBuilder(GetAddress(), Address::kEmpty, inquiry_mode_,
+                                                       inquiry_->lap));
     inquiry_->next_inquiry_event = now + kInquiryInterval;
   }
 }
@@ -2524,7 +2506,7 @@ void BrEdrController::CheckExpiringConnection(uint16_t handle) {
 
   if (connection.IsNearExpiring()) {
     SendLinkLayerPacket(
-            model::packets::PingRequestBuilder::Create(connection.own_address, connection.address));
+            model::packets::PingRequestBuilder(connection.own_address, connection.address));
     ScheduleTask(std::chrono::duration_cast<milliseconds>(connection.TimeUntilExpired()),
                  [this, handle] { CheckExpiringConnection(handle); });
     return;
@@ -2535,27 +2517,27 @@ void BrEdrController::CheckExpiringConnection(uint16_t handle) {
 }
 
 void BrEdrController::IncomingPingRequest(model::packets::LinkLayerPacketView incoming) {
-  auto view = model::packets::PingRequestView::Create(incoming);
-  ASSERT(view.IsValid());
-  SendLinkLayerPacket(model::packets::PingResponseBuilder::Create(incoming.GetDestinationAddress(),
-                                                                  incoming.GetSourceAddress()));
+  auto view = model::packets::PingRequestView::Decode(incoming);
+  ASSERT(view.has_value());
+  SendLinkLayerPacket(model::packets::PingResponseBuilder(incoming.GetDestinationAddress(),
+                                                          incoming.GetSourceAddress()));
 }
 
 TaskId BrEdrController::StartScoStream(Address address) {
   auto sco_handle = connections_.GetScoConnectionHandle(address);
   ASSERT(sco_handle.has_value());
 
-  auto sco_builder = bluetooth::hci::ScoBuilder::Create(
-          *sco_handle, PacketStatusFlag::CORRECTLY_RECEIVED, {0, 0, 0, 0, 0});
+  auto sco_builder = bluetooth::hci::ScoBuilder(*sco_handle, PacketStatusFlag::CORRECTLY_RECEIVED,
+                                                {0, 0, 0, 0, 0});
 
-  auto sco_bytes = sco_builder->SerializeToBytes();
-  auto sco_view = bluetooth::hci::ScoView::Create(
+  auto sco_bytes = EncodePacket(sco_builder);
+  auto sco_view = bluetooth::hci::ScoView::Decode(
           pdl::packet::slice(std::make_shared<std::vector<uint8_t>>(std::move(sco_bytes))));
-  ASSERT(sco_view.IsValid());
+  ASSERT(sco_view.has_value());
 
-  return SchedulePeriodicTask(0ms, 20ms, [this, address, sco_view]() {
+  return SchedulePeriodicTask(0ms, 20ms, [this, sco_view]() {
     INFO(id_, "SCO sending...");
-    SendScoToRemote(sco_view);
+    SendScoToRemote(*sco_view);
   });
 }
 

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "hci/address.h"
+#include "packet_sink.h"
 #include "packets/link_layer_packets.h"
 #include "phy.h"
 
@@ -58,8 +59,12 @@ public:
   virtual void ReceiveLinkLayerPacket(model::packets::LinkLayerPacketView /*packet*/,
                                       Phy::Type /*type*/, int8_t /*rssi*/) {}
 
-  void SendLinkLayerPacket(std::shared_ptr<model::packets::LinkLayerPacketBuilder> packet,
-                           Phy::Type type, int8_t tx_power = 0);
+  template <typename Builder>
+  void SendLinkLayerPacket(Builder const& packet, Phy::Type type, int8_t tx_power = 0) {
+    if (auto bytes = TryEncodePacket(packet)) {
+      SendLinkLayerPacket(*bytes, type, tx_power);
+    }
+  }
 
   void SendLinkLayerPacket(std::vector<uint8_t> const& packet, Phy::Type type, int8_t tx_power = 0);
 

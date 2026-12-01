@@ -1594,14 +1594,14 @@ void LeController::LeAdvertising() {
     // is unmasked.
 #if 0
     if (IsLeEventUnmasked(SubeventCode::ENHANCED_CONNECTION_COMPLETE)) {
-      send_event_(bluetooth::hci::LeEnhancedConnectionCompleteV1Builder::Create(
+      send_event_(bluetooth::hci::LeEnhancedConnectionCompleteV1Builder(
           ErrorCode::ADVERTISING_TIMEOUT, 0, Role::CENTRAL,
           AddressType::PUBLIC_DEVICE_ADDRESS, Address(), Address(), Address(),
           0, 0, 0, ClockAccuracy::PPM_500));
     } else
 #endif
     if (IsLeEventUnmasked(SubeventCode::LE_CONNECTION_COMPLETE)) {
-      send_event_(bluetooth::hci::LeConnectionCompleteBuilder::Create(
+      send_event_(bluetooth::hci::LeConnectionCompleteBuilder(
               ErrorCode::ADVERTISING_TIMEOUT, 0, Role::CENTRAL, AddressType::PUBLIC_DEVICE_ADDRESS,
               Address(), 0, 0, 0, ClockAccuracy::PPM_500));
     }
@@ -1633,7 +1633,7 @@ void LeController::LeAdvertising() {
         break;
     }
 
-    SendLeLinkLayerPacket(model::packets::LeLegacyAdvertisingPduBuilder::Create(
+    SendLeLinkLayerPacket(model::packets::LeLegacyAdvertisingPduBuilder(
                                   legacy_advertiser_.advertising_address.GetAddress(),
                                   legacy_advertiser_.target_address.GetAddress(),
                                   static_cast<model::packets::AddressType>(
@@ -1674,13 +1674,13 @@ void LeController::LeAdvertising() {
       // is unmasked.
       if (high_duty_cycle_connectable_directed_advertising &&
           IsLeEventUnmasked(SubeventCode::LE_ENHANCED_CONNECTION_COMPLETE_V1)) {
-        send_event_(bluetooth::hci::LeEnhancedConnectionCompleteV1Builder::Create(
+        send_event_(bluetooth::hci::LeEnhancedConnectionCompleteV1Builder(
                 ErrorCode::ADVERTISING_TIMEOUT, 0, Role::CENTRAL,
                 AddressType::PUBLIC_DEVICE_ADDRESS, Address(), Address(), Address(), 0, 0, 0,
                 ClockAccuracy::PPM_500));
       } else if (high_duty_cycle_connectable_directed_advertising &&
                  IsLeEventUnmasked(SubeventCode::LE_CONNECTION_COMPLETE)) {
-        send_event_(bluetooth::hci::LeConnectionCompleteBuilder::Create(
+        send_event_(bluetooth::hci::LeConnectionCompleteBuilder(
                 ErrorCode::ADVERTISING_TIMEOUT, 0, Role::CENTRAL,
                 AddressType::PUBLIC_DEVICE_ADDRESS, Address(), 0, 0, 0, ClockAccuracy::PPM_500));
       }
@@ -1693,7 +1693,7 @@ void LeController::LeAdvertising() {
                 advertiser.max_extended_advertising_events != 0
                         ? advertiser.num_completed_extended_advertising_events
                         : 0;
-        send_event_(bluetooth::hci::LeAdvertisingSetTerminatedBuilder::Create(
+        send_event_(bluetooth::hci::LeAdvertisingSetTerminatedBuilder(
                 ErrorCode::ADVERTISING_TIMEOUT, advertiser.advertising_handle, 0,
                 num_completed_extended_advertising_events));
       }
@@ -1710,7 +1710,7 @@ void LeController::LeAdvertising() {
       advertiser.Disable();
 
       if (IsLeEventUnmasked(SubeventCode::LE_ADVERTISING_SET_TERMINATED)) {
-        send_event_(bluetooth::hci::LeAdvertisingSetTerminatedBuilder::Create(
+        send_event_(bluetooth::hci::LeAdvertisingSetTerminatedBuilder(
                 ErrorCode::ADVERTISING_TIMEOUT, advertiser.advertising_handle, 0,
                 advertiser.num_completed_extended_advertising_events));
       }
@@ -1752,7 +1752,7 @@ void LeController::LeAdvertising() {
             break;
         }
 
-        SendLeLinkLayerPacket(model::packets::LeLegacyAdvertisingPduBuilder::Create(
+        SendLeLinkLayerPacket(model::packets::LeLegacyAdvertisingPduBuilder(
                                       advertiser.advertising_address.GetAddress(),
                                       advertiser.target_address.GetAddress(),
                                       static_cast<model::packets::AddressType>(
@@ -1763,7 +1763,7 @@ void LeController::LeAdvertising() {
                               advertiser.advertising_tx_power);
       } else {
         SendLeLinkLayerPacket(
-                model::packets::LeExtendedAdvertisingPduBuilder::Create(
+                model::packets::LeExtendedAdvertisingPduBuilder(
                         advertiser.advertising_address.GetAddress(),
                         advertiser.target_address.GetAddress(),
                         static_cast<model::packets::AddressType>(
@@ -1799,7 +1799,7 @@ void LeController::LeAdvertising() {
       model::packets::BigInfo big_info(num_bis, nse, iso_interval, bn, pto, irc, max_pdu,
                                        sdu_interval, max_sdu, phy, framing, encryption);
 
-      SendLeLinkLayerPacket(model::packets::LePeriodicAdvertisingPduBuilder::Create(
+      SendLeLinkLayerPacket(model::packets::LePeriodicAdvertisingPduBuilder(
                                     advertiser.advertising_address.GetAddress(), Address(),
                                     static_cast<model::packets::AddressType>(
                                             advertiser.advertising_address.GetAddressType()),

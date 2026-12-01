@@ -26,6 +26,7 @@
 #include "hci/address_with_type.h"
 #include "model/controller/dual_mode_controller.h"
 #include "model/controller/le_controller.h"
+#include "packet_sink.h"
 #include "packets/hci_packets.h"
 #include "packets/link_layer_packets.h"
 #include "test_helpers.h"
@@ -47,18 +48,17 @@ public:
     sent_packets_.clear();
     events_.clear();
 
-    controller_.RegisterEventChannel([this](std::shared_ptr<EventBuilder> event) {
+    controller_.RegisterEventChannel([this](std::shared_ptr<std::vector<uint8_t>> event) {
       event_listener_called_++;
       events_.push_back(event);
     });
 
-    controller_.RegisterRemoteChannel(
-            [this](std::shared_ptr<model::packets::LinkLayerPacketBuilder> packet,
-                   Phy::Type /* phy */, int8_t /* tx_power */) {
-              remote_listener_called_++;
-              last_sent_packet_ = packet;
-              sent_packets_.push_back(packet);
-            });
+    controller_.RegisterRemoteChannel([this](std::shared_ptr<std::vector<uint8_t>> packet,
+                                             Phy::Type /* phy */, int8_t /* tx_power */) {
+      remote_listener_called_++;
+      last_sent_packet_ = packet;
+      sent_packets_.push_back(packet);
+    });
 
     auto to_mask = [](auto event) -> uint64_t {
       return UINT64_C(1) << (static_cast<uint8_t>(event) - 1);
@@ -99,7 +99,7 @@ public:
 
     // Send Periodic Advertising PDU to establish sync
     model::packets::BigInfo empty_big_info(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    auto pdu = model::packets::LePeriodicAdvertisingPduBuilder::Create(
+    auto pdu = model::packets::LePeriodicAdvertisingPduBuilder(
             peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, sid,
             0x7F /* tx_power */, 0x0100 /* advertising_interval */, empty_big_info, {});
     controller_.IncomingPacket(FromBuilder(std::move(pdu)), -90);
@@ -110,16 +110,16 @@ public:
                                      1 /* bn */, 0 /* pto */, 2 /* irc */, 251 /* max_pdu */,
                                      10000 /* sdu_interval */, 251 /* max_sdu */, 1 /* phy */,
                                      0 /* framing */, 0 /* encryption */);
-    auto pdu = model::packets::LePeriodicAdvertisingPduBuilder::Create(
+    auto pdu = model::packets::LePeriodicAdvertisingPduBuilder(
             peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, sid,
             0x7F /* tx_power */, 0x0100 /* advertising_interval */, big_info, {});
     controller_.IncomingPacket(FromBuilder(std::move(pdu)), -90);
   }
 
-  static model::packets::LinkLayerPacketView FromBuilder(
-          std::unique_ptr<pdl::packet::Builder> builder) {
-    auto data = std::make_shared<std::vector<uint8_t>>(builder->SerializeToBytes());
-    return model::packets::LinkLayerPacketView::Create(pdl::packet::slice(data));
+  template <typename Builder>
+  static model::packets::LinkLayerPacketView FromBuilder(Builder const& builder) {
+    auto data = std::make_shared<std::vector<uint8_t>>(EncodePacket(builder));
+    return *model::packets::LinkLayerPacketView::Decode(pdl::packet::slice(data));
   }
 
 protected:
@@ -130,9 +130,9 @@ protected:
   bool scanning_started_{false};
   unsigned event_listener_called_{0};
   unsigned remote_listener_called_{0};
-  std::shared_ptr<model::packets::LinkLayerPacketBuilder> last_sent_packet_{nullptr};
-  std::vector<std::shared_ptr<model::packets::LinkLayerPacketBuilder>> sent_packets_{};
-  std::vector<std::shared_ptr<EventBuilder>> events_{};
+  std::shared_ptr<std::vector<uint8_t>> last_sent_packet_{nullptr};
+  std::vector<std::shared_ptr<std::vector<uint8_t>>> sent_packets_{};
+  std::vector<std::shared_ptr<std::vector<uint8_t>>> events_{};
 };
 
 TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesSourceAddress) {
@@ -141,7 +141,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesSourceAddress) {
   SendBigInfoReport(peer_address, 0x01 /* sid */);
 
   // Send LL_BIG_TERMINATE_IND from peer advertiser address with matching sid
-  auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
+  auto terminate_ind = model::packets::LlBigTerminateIndBuilder(
           peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x01 /* sid */,
           0x16 /* reason: Remote User Terminated Connection */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
@@ -149,7 +149,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesSourceAddress) {
   // Subsequent Periodic Advertising PDU with num_bis = 0 should be handled without
   // double-terminating
   model::packets::BigInfo empty_big_info(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-  auto pdu = model::packets::LePeriodicAdvertisingPduBuilder::Create(
+  auto pdu = model::packets::LePeriodicAdvertisingPduBuilder(
           peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x01,
           0x7F /* tx_power */, 0x0100 /* advertising_interval */, empty_big_info, {});
   controller_.IncomingPacket(FromBuilder(std::move(pdu)), -90);
@@ -180,7 +180,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesResolvedIdentityAdd
 
   // Establish sync using RPA
   model::packets::BigInfo empty_big_info(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-  auto pdu = model::packets::LePeriodicAdvertisingPduBuilder::Create(
+  auto pdu = model::packets::LePeriodicAdvertisingPduBuilder(
           peer_rpa, Address::kEmpty, model::packets::AddressType::RANDOM, 0x01, 0x7F /* tx_power */,
           0x0100 /* advertising_interval */, empty_big_info, {});
   controller_.IncomingPacket(FromBuilder(std::move(pdu)), -90);
@@ -189,7 +189,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesResolvedIdentityAdd
   SendBigInfoReport(peer_rpa, 0x01 /* sid */);
 
   // Send LL_BIG_TERMINATE_IND from peer RPA
-  auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
+  auto terminate_ind = model::packets::LlBigTerminateIndBuilder(
           peer_rpa, Address::kEmpty, model::packets::AddressType::RANDOM, 0x01 /* sid */,
           0x16 /* reason: Remote User Terminated Connection */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
@@ -197,7 +197,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesResolvedIdentityAdd
   // Subsequent Periodic Advertising PDU with num_bis = 0 should be handled without
   // double-terminating
   model::packets::BigInfo empty_big_info_after(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-  auto pdu_after = model::packets::LePeriodicAdvertisingPduBuilder::Create(
+  auto pdu_after = model::packets::LePeriodicAdvertisingPduBuilder(
           peer_rpa, Address::kEmpty, model::packets::AddressType::RANDOM, 0x01, 0x7F /* tx_power */,
           0x0100 /* advertising_interval */, empty_big_info_after, {});
   controller_.IncomingPacket(FromBuilder(std::move(pdu_after)), -90);
@@ -228,7 +228,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesRandomIdentityAddre
 
   // Establish sync using RPA
   model::packets::BigInfo empty_big_info(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-  auto pdu = model::packets::LePeriodicAdvertisingPduBuilder::Create(
+  auto pdu = model::packets::LePeriodicAdvertisingPduBuilder(
           peer_rpa, Address::kEmpty, model::packets::AddressType::RANDOM, 0x01, 0x7F /* tx_power */,
           0x0100 /* advertising_interval */, empty_big_info, {});
   controller_.IncomingPacket(FromBuilder(std::move(pdu)), -90);
@@ -237,7 +237,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesRandomIdentityAddre
   SendBigInfoReport(peer_rpa, 0x01 /* sid */);
 
   // Send LL_BIG_TERMINATE_IND from peer RPA
-  auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
+  auto terminate_ind = model::packets::LlBigTerminateIndBuilder(
           peer_rpa, Address::kEmpty, model::packets::AddressType::RANDOM, 0x01 /* sid */,
           0x16 /* reason: Remote User Terminated Connection */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
@@ -245,7 +245,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesRandomIdentityAddre
   // Subsequent Periodic Advertising PDU with num_bis = 0 should be handled without
   // double-terminating
   model::packets::BigInfo empty_big_info_after(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-  auto pdu_after = model::packets::LePeriodicAdvertisingPduBuilder::Create(
+  auto pdu_after = model::packets::LePeriodicAdvertisingPduBuilder(
           peer_rpa, Address::kEmpty, model::packets::AddressType::RANDOM, 0x01, 0x7F /* tx_power */,
           0x0100 /* advertising_interval */, empty_big_info_after, {});
   controller_.IncomingPacket(FromBuilder(std::move(pdu_after)), -90);
@@ -258,7 +258,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMismatchedAddressIgnored) 
   SendBigInfoReport(peer_address, 0x01 /* sid */);
 
   // Send LL_BIG_TERMINATE_IND from an unrelated address
-  auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
+  auto terminate_ind = model::packets::LlBigTerminateIndBuilder(
           other_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x01 /* sid */,
           0x16 /* reason */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
@@ -270,7 +270,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMismatchedSidIgnored) {
   SendBigInfoReport(peer_address, 0x01 /* sid */);
 
   // Send LL_BIG_TERMINATE_IND with mismatched sid (0x02 instead of 0x01)
-  auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
+  auto terminate_ind = model::packets::LlBigTerminateIndBuilder(
           peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x02 /* sid */,
           0x16 /* reason */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
@@ -281,7 +281,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndWithoutBigInfoIgnored) {
   EstablishPeriodicSync(peer_address, 0x01 /* sid */);
 
   // Send LL_BIG_TERMINATE_IND when no BIG Info has been established
-  auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
+  auto terminate_ind = model::packets::LlBigTerminateIndBuilder(
           peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x01 /* sid */,
           0x16 /* reason */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
@@ -290,6 +290,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndWithoutBigInfoIgnored) {
 TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndInvalidPacket) {
   // Send a packet with valid LinkLayerPacket header but invalid/truncated LlBigTerminateInd payload
   std::vector<uint8_t> invalid_bytes = {
+          static_cast<uint8_t>(model::packets::PacketType::LL_BIG_TERMINATE_IND),  // Type (1 byte)
           0,
           0,
           0,
@@ -302,13 +303,14 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndInvalidPacket) {
           0,
           0,
           0,  // Destination Address (6 bytes)
-          static_cast<uint8_t>(model::packets::PacketType::LL_BIG_TERMINATE_IND),  // Type (1 byte)
           // Missing full payload: advertising_address_type (1 byte), sid (1 byte), reason (1 byte),
           // instant (2 bytes)
   };
   auto data = std::make_shared<std::vector<uint8_t>>(std::move(invalid_bytes));
-  auto packet_view = model::packets::LinkLayerPacketView::Create(pdl::packet::slice(data));
-  controller_.IncomingPacket(packet_view, -90);
+  auto packet_view = model::packets::LinkLayerPacketView::Decode(pdl::packet::slice(data));
+  ASSERT_TRUE(packet_view.has_value());
+  ASSERT_EQ(packet_view->GetType(), model::packets::PacketType::LL_BIG_TERMINATE_IND);
+  controller_.IncomingPacket(*packet_view, -90);
 }
 
 TEST_F(LeBigTerminateIndTest, PeriodicAdvertisingZeroNumBisTerminatesActiveBig) {
@@ -318,7 +320,7 @@ TEST_F(LeBigTerminateIndTest, PeriodicAdvertisingZeroNumBisTerminatesActiveBig) 
 
   // Send a Periodic Advertising PDU with num_bis = 0 while BIG is active
   model::packets::BigInfo empty_big_info(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-  auto pdu = model::packets::LePeriodicAdvertisingPduBuilder::Create(
+  auto pdu = model::packets::LePeriodicAdvertisingPduBuilder(
           peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x01,
           0x7F /* tx_power */, 0x0100 /* advertising_interval */, empty_big_info, {});
   controller_.IncomingPacket(FromBuilder(std::move(pdu)), -90);
@@ -342,13 +344,12 @@ TEST_F(LeBigTerminateIndTest, PeriodicAdvertisingSyncTimeoutDoesNotTerminateActi
   SendBigInfoReport(peer_address);
 
   // Synchronize to the BIG via ForwardToLl
-  auto create_sync_cmd = LeBigCreateSyncBuilder::Create(
+  auto create_sync_cmd = LeBigCreateSyncBuilder(
           0x01 /* big_handle */, 0x0000 /* sync_handle */, Enable::DISABLED /* encryption */,
           std::array<uint8_t, 16>{0} /* broadcast_code */, 0 /* mse */,
           0x0100 /* big_sync_timeout */, std::vector<uint8_t>{1} /* bis */);
-  auto create_sync_bytes =
-          std::make_shared<std::vector<uint8_t>>(create_sync_cmd->SerializeToBytes());
-  controller_.ForwardToLl(CommandView::Create(pdl::packet::slice(create_sync_bytes)));
+  auto create_sync_bytes = std::make_shared<std::vector<uint8_t>>(EncodePacket(create_sync_cmd));
+  controller_.ForwardToLl(*CommandView::Decode(pdl::packet::slice(create_sync_bytes)));
   controller_.Tick();
 
   // Advance time beyond PA sync timeout (100ms)
@@ -361,11 +362,11 @@ TEST_F(LeBigTerminateIndTest, PeriodicAdvertisingSyncTimeoutDoesNotTerminateActi
 
   // Verify that the BIG is still active by successfully terminating it via ForwardToLl
   // (Core Spec Vol 6, Part B § 4.4.6: Losing PA sync does not terminate BIG sync).
-  auto terminate_sync_cmd = LeBigTerminateSyncBuilder::Create(0x01 /* big_handle */);
+  auto terminate_sync_cmd = LeBigTerminateSyncBuilder(0x01 /* big_handle */);
   auto terminate_sync_bytes =
-          std::make_shared<std::vector<uint8_t>>(terminate_sync_cmd->SerializeToBytes());
+          std::make_shared<std::vector<uint8_t>>(EncodePacket(terminate_sync_cmd));
   events_before = events_.size();
-  controller_.ForwardToLl(CommandView::Create(pdl::packet::slice(terminate_sync_bytes)));
+  controller_.ForwardToLl(*CommandView::Decode(pdl::packet::slice(terminate_sync_bytes)));
   controller_.Tick();
 
   // Verify that LeBigTerminateSync completed successfully (event emitted)
@@ -431,22 +432,21 @@ TEST_F(LeBigTerminateIndTest, LeTerminateBigTransmitsLlBigTerminateInd) {
             ErrorCode::SUCCESS);
 
   // 1. Create BIG via ForwardToLl
-  auto create_big_cmd = LeCreateBigBuilder::Create(
+  auto create_big_cmd = LeCreateBigBuilder(
           0x00 /* big_handle */, 0x00 /* advertising_handle */, 1 /* num_bis */,
           10000 /* sdu_interval */, 100 /* max_sdu */, 4000 /* max_transport_latency */,
           2 /* rtn */, SecondaryPhyType::LE_1M, Packing::SEQUENTIAL, Enable::DISABLED /* framing */,
           Enable::DISABLED /* encryption */, std::array<uint8_t, 16>{0} /* broadcast_code */);
-  auto create_big_bytes =
-          std::make_shared<std::vector<uint8_t>>(create_big_cmd->SerializeToBytes());
-  controller_.ForwardToLl(CommandView::Create(pdl::packet::slice(create_big_bytes)));
+  auto create_big_bytes = std::make_shared<std::vector<uint8_t>>(EncodePacket(create_big_cmd));
+  controller_.ForwardToLl(*CommandView::Decode(pdl::packet::slice(create_big_bytes)));
 
   // 2. Terminate BIG via ForwardToLl
   size_t packets_before = sent_packets_.size();
-  auto terminate_big_cmd = LeTerminateBigBuilder::Create(
-          0x00 /* big_handle */, ErrorCode::CONNECTION_TERMINATED_BY_LOCAL_HOST);
+  auto terminate_big_cmd = LeTerminateBigBuilder(0x00 /* big_handle */,
+                                                 ErrorCode::CONNECTION_TERMINATED_BY_LOCAL_HOST);
   auto terminate_big_bytes =
-          std::make_shared<std::vector<uint8_t>>(terminate_big_cmd->SerializeToBytes());
-  controller_.ForwardToLl(CommandView::Create(pdl::packet::slice(terminate_big_bytes)));
+          std::make_shared<std::vector<uint8_t>>(EncodePacket(terminate_big_cmd));
+  controller_.ForwardToLl(*CommandView::Decode(pdl::packet::slice(terminate_big_bytes)));
   controller_.Tick();
 
   // Verify that an LlBigTerminateInd link layer packet was transmitted through

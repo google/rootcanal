@@ -108,7 +108,7 @@ public:
 
   std::string ToString() const {
     std::stringstream ss;
-    ss << address_ << "[" << AddressTypeText(address_type_) << "]";
+    ss << address_ << "[" << AddressTypeToString(address_type_) << "]";
     return ss.str();
   }
 
@@ -167,6 +167,6 @@ struct fmt::formatter<bluetooth::hci::AddressWithType> {
               format_context& ctx) const -> format_context::iterator {
     auto out = presentation == 'x' ? fmt::format_to(ctx.out(), "{:x}", a.GetAddress())
                                    : fmt::format_to(ctx.out(), "{:X}", a.GetAddress());
-    return fmt::format_to(out, "[{}]", AddressTypeText(a.GetAddressType()));
+    return fmt::format_to(out, "[{}]", AddressTypeToString(a.GetAddressType()));
   }
 };

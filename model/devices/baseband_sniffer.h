@@ -20,15 +20,12 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "hci/address.h"
 #include "model/devices/device.h"
 #include "packets/link_layer_packets.h"
 #include "phy.h"
-
-namespace bredr_bb {
-class BaseBandPacketBuilder;
-}  // namespace bredr_bb
 
 namespace rootcanal {
 
@@ -50,7 +47,7 @@ public:
                                       int8_t rssi) override;
 
 private:
-  void AppendRecord(std::unique_ptr<bredr_bb::BaseBandPacketBuilder> packet);
+  void AppendRecord(std::vector<uint8_t> const& bytes);
   std::ofstream output_;
 };
 

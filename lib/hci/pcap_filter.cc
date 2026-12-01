@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "log.h"
+#include "packet_sink.h"
 #include "packets/hci_packets.h"
 
 using namespace bluetooth::hci;
@@ -66,23 +67,23 @@ std::vector<uint8_t> PcapFilter::FilterHciPacket(std::vector<uint8_t> const& pac
 }
 
 std::vector<uint8_t> PcapFilter::FilterHciCommand(std::vector<uint8_t> const& packet) {
-  auto command = CommandView::Create(create_packet_view(packet));
-  ASSERT(command.IsValid());
-  switch (command.GetOpCode()) {
+  auto command = CommandView::Decode(create_packet_view(packet));
+  ASSERT(command.has_value());
+  switch (command->GetOpCode()) {
     case OpCode::WRITE_LOCAL_NAME:
-      return FilterWriteLocalName(command);
+      return FilterWriteLocalName(*command);
     case OpCode::WRITE_EXTENDED_INQUIRY_RESPONSE:
-      return FilterWriteExtendedInquiryResponse(command);
+      return FilterWriteExtendedInquiryResponse(*command);
     case OpCode::LE_SET_ADVERTISING_DATA:
-      return FilterLeSetAdvertisingData(command);
+      return FilterLeSetAdvertisingData(*command);
     case OpCode::LE_SET_SCAN_RESPONSE_DATA:
-      return FilterLeSetScanResponseData(command);
+      return FilterLeSetScanResponseData(*command);
     case OpCode::LE_SET_EXTENDED_ADVERTISING_DATA:
-      return FilterLeSetExtendedAdvertisingData(command);
+      return FilterLeSetExtendedAdvertisingData(*command);
     case OpCode::LE_SET_EXTENDED_SCAN_RESPONSE_DATA:
-      return FilterLeSetExtendedScanResponseData(command);
+      return FilterLeSetExtendedScanResponseData(*command);
     case OpCode::LE_SET_PERIODIC_ADVERTISING_DATA:
-      return FilterLeSetPeriodicAdvertisingData(command);
+      return FilterLeSetPeriodicAdvertisingData(*command);
     default:
       break;
   }
@@ -90,39 +91,39 @@ std::vector<uint8_t> PcapFilter::FilterHciCommand(std::vector<uint8_t> const& pa
 }
 
 std::vector<uint8_t> PcapFilter::FilterHciEvent(std::vector<uint8_t> const& packet) {
-  auto event = EventView::Create(create_packet_view(packet));
-  ASSERT(event.IsValid());
-  switch (event.GetEventCode()) {
+  auto event = EventView::Decode(create_packet_view(packet));
+  ASSERT(event.has_value());
+  switch (event->GetEventCode()) {
     case EventCode::LE_META_EVENT: {
-      auto le_meta_event = LeMetaEventView::Create(event);
-      ASSERT(le_meta_event.IsValid());
-      switch (le_meta_event.GetSubeventCode()) {
+      auto le_meta_event = LeMetaEventView::Decode(*event);
+      ASSERT(le_meta_event.has_value());
+      switch (le_meta_event->GetSubeventCode()) {
         case SubeventCode::LE_ADVERTISING_REPORT:
-          return FilterLeAdvertisingReport(le_meta_event);
+          return FilterLeAdvertisingReport(*le_meta_event);
         case SubeventCode::LE_EXTENDED_ADVERTISING_REPORT:
-          return FilterLeExtendedAdvertisingReport(le_meta_event);
+          return FilterLeExtendedAdvertisingReport(*le_meta_event);
         default:
           break;
       }
       break;
     }
     case EventCode::COMMAND_COMPLETE: {
-      auto command_complete = CommandCompleteView::Create(event);
-      ASSERT(command_complete.IsValid());
-      switch (command_complete.GetCommandOpCode()) {
+      auto command_complete = CommandCompleteView::Decode(*event);
+      ASSERT(command_complete.has_value());
+      switch (command_complete->GetCommandOpCode()) {
         case OpCode::READ_LOCAL_NAME:
-          return FilterReadLocalNameComplete(command_complete);
+          return FilterReadLocalNameComplete(*command_complete);
         case OpCode::READ_EXTENDED_INQUIRY_RESPONSE:
-          return FilterReadExtendedInquiryResponseComplete(command_complete);
+          return FilterReadExtendedInquiryResponseComplete(*command_complete);
         default:
           break;
       }
       break;
     }
     case EventCode::REMOTE_NAME_REQUEST_COMPLETE:
-      return FilterRemoteNameRequestComplete(event);
+      return FilterRemoteNameRequestComplete(*event);
     case EventCode::EXTENDED_INQUIRY_RESULT:
-      return FilterExtendedInquiryResult(event);
+      return FilterExtendedInquiryResult(*event);
     default:
       break;
   }
@@ -130,31 +131,29 @@ std::vector<uint8_t> PcapFilter::FilterHciEvent(std::vector<uint8_t> const& pack
 }
 
 static std::vector<uint8_t> FilterHciAcl(std::vector<uint8_t> const& packet) {
-  auto acl = AclView::Create(create_packet_view(packet));
+  auto acl = AclView::Decode(create_packet_view(packet));
+  ASSERT(acl.has_value());
   std::vector<uint8_t> payload;
-  payload.resize(acl.GetPayload().size());
-  ASSERT(acl.IsValid());
-  return AclBuilder::Create(acl.GetHandle(), acl.GetPacketBoundaryFlag(), acl.GetBroadcastFlag(),
-                            std::move(payload))
-          ->SerializeToBytes();
+  payload.resize(acl->GetPayload().size());
+  return EncodePacket(AclBuilder(acl->GetHandle(), acl->GetPacketBoundaryFlag(),
+                                 acl->GetBroadcastFlag(), std::move(payload)));
 }
 
 static std::vector<uint8_t> FilterHciSco(std::vector<uint8_t> const& packet) {
-  auto sco = ScoView::Create(create_packet_view(packet));
+  auto sco = ScoView::Decode(create_packet_view(packet));
+  ASSERT(sco.has_value());
   std::vector<uint8_t> data;
-  data.resize(sco.GetData().size());
-  ASSERT(sco.IsValid());
-  return ScoBuilder::Create(sco.GetHandle(), sco.GetPacketStatusFlag(), data)->SerializeToBytes();
+  data.resize(sco->GetData().size());
+  return EncodePacket(ScoBuilder(sco->GetHandle(), sco->GetPacketStatusFlag(), data));
 }
 
 static std::vector<uint8_t> FilterHciIso(std::vector<uint8_t> const& packet) {
-  auto iso = IsoView::Create(create_packet_view(packet));
+  auto iso = IsoView::Decode(create_packet_view(packet));
+  ASSERT(iso.has_value());
   std::vector<uint8_t> payload;
-  payload.resize(iso.GetPayload().size());
-  ASSERT(iso.IsValid());
-  return IsoBuilder::Create(iso.GetConnectionHandle(), iso.GetPbFlag(), iso.GetTsFlag(),
-                            std::move(payload))
-          ->SerializeToBytes();
+  payload.resize(iso->GetPayload().size());
+  return EncodePacket(IsoBuilder(iso->GetConnectionHandle(), iso->GetPbFlag(), iso->GetTsFlag(),
+                                 std::move(payload)));
 }
 
 // Replace device names in GAP entries.
@@ -203,174 +202,166 @@ void PcapFilter::FilterGapData(std::vector<uint8_t>& gap_data) {
 
 // Replace the local device name.
 std::vector<uint8_t> PcapFilter::FilterWriteLocalName(CommandView& command) {
-  auto parameters = WriteLocalNameView::Create(command);
-  ASSERT(parameters.IsValid());
+  auto parameters = WriteLocalNameView::Decode(command);
+  ASSERT(parameters.has_value());
 
-  std::array<uint8_t, 248> local_name = ChangeDeviceName(parameters.GetLocalName());
-  return WriteLocalNameBuilder::Create(local_name)->SerializeToBytes();
+  std::array<uint8_t, 248> local_name = ChangeDeviceName(parameters->GetLocalName());
+  return EncodePacket(WriteLocalNameBuilder(local_name));
 }
 
 // Replace the device names in the GAP entries of the extended inquiry response.
 std::vector<uint8_t> PcapFilter::FilterWriteExtendedInquiryResponse(CommandView& command) {
-  auto parameters = WriteExtendedInquiryResponseView::Create(command);
-  ASSERT(parameters.IsValid());
+  auto parameters = WriteExtendedInquiryResponseView::Decode(command);
+  ASSERT(parameters.has_value());
 
-  std::array<uint8_t, 240> extended_inquiry_response = parameters.GetExtendedInquiryResponse();
+  std::array<uint8_t, 240> extended_inquiry_response = parameters->GetExtendedInquiryResponse();
   FilterGapData(extended_inquiry_response.data(), extended_inquiry_response.size());
-  return WriteExtendedInquiryResponseBuilder::Create(parameters.GetFecRequired(),
-                                                     extended_inquiry_response)
-          ->SerializeToBytes();
+  return EncodePacket(WriteExtendedInquiryResponseBuilder(parameters->GetFecRequired(),
+                                                          extended_inquiry_response));
 }
 
 // Replace the device names in the GAP entries of the advertising data.
 std::vector<uint8_t> PcapFilter::FilterLeSetAdvertisingData(CommandView& command) {
-  auto parameters = LeSetAdvertisingDataView::Create(command);
-  ASSERT(parameters.IsValid());
+  auto parameters = LeSetAdvertisingDataView::Decode(command);
+  ASSERT(parameters.has_value());
 
-  std::vector<uint8_t> advertising_data = parameters.GetAdvertisingData();
+  std::vector<uint8_t> advertising_data = parameters->GetAdvertisingData();
   FilterGapData(advertising_data);
-  return LeSetAdvertisingDataBuilder::Create(advertising_data)->SerializeToBytes();
+  return EncodePacket(LeSetAdvertisingDataBuilder(advertising_data));
 }
 
 // Replace the device names in the GAP entries of the scan response data.
 std::vector<uint8_t> PcapFilter::FilterLeSetScanResponseData(CommandView& command) {
-  auto parameters = LeSetScanResponseDataView::Create(command);
-  ASSERT(parameters.IsValid());
+  auto parameters = LeSetScanResponseDataView::Decode(command);
+  ASSERT(parameters.has_value());
 
-  std::vector<uint8_t> advertising_data = parameters.GetAdvertisingData();
+  std::vector<uint8_t> advertising_data = parameters->GetAdvertisingData();
   FilterGapData(advertising_data);
-  return LeSetScanResponseDataBuilder::Create(advertising_data)->SerializeToBytes();
+  return EncodePacket(LeSetScanResponseDataBuilder(advertising_data));
 }
 
 // Replace the device names in the GAP entries of the extended advertising data.
 std::vector<uint8_t> PcapFilter::FilterLeSetExtendedAdvertisingData(CommandView& command) {
-  auto parameters = LeSetExtendedAdvertisingDataView::Create(command);
-  ASSERT(parameters.IsValid());
+  auto parameters = LeSetExtendedAdvertisingDataView::Decode(command);
+  ASSERT(parameters.has_value());
 
-  std::vector<uint8_t> advertising_data = parameters.GetAdvertisingData();
+  std::vector<uint8_t> advertising_data = parameters->GetAdvertisingData();
   FilterGapData(advertising_data);
-  return LeSetExtendedAdvertisingDataBuilder::Create(
-                 parameters.GetAdvertisingHandle(), parameters.GetOperation(),
-                 parameters.GetFragmentPreference(), advertising_data)
-          ->SerializeToBytes();
+  return EncodePacket(LeSetExtendedAdvertisingDataBuilder(
+          parameters->GetAdvertisingHandle(), parameters->GetOperation(),
+          parameters->GetFragmentPreference(), advertising_data));
 }
 
 // Replace the device names in the GAP entries of the extended scan response
 // data.
 std::vector<uint8_t> PcapFilter::FilterLeSetExtendedScanResponseData(CommandView& command) {
-  auto parameters = LeSetExtendedScanResponseDataView::Create(command);
-  ASSERT(parameters.IsValid());
+  auto parameters = LeSetExtendedScanResponseDataView::Decode(command);
+  ASSERT(parameters.has_value());
 
-  std::vector<uint8_t> advertising_data = parameters.GetScanResponseData();
+  std::vector<uint8_t> advertising_data = parameters->GetScanResponseData();
   FilterGapData(advertising_data);
-  return LeSetExtendedScanResponseDataBuilder::Create(
-                 parameters.GetAdvertisingHandle(), parameters.GetOperation(),
-                 parameters.GetFragmentPreference(), advertising_data)
-          ->SerializeToBytes();
+  return EncodePacket(LeSetExtendedScanResponseDataBuilder(
+          parameters->GetAdvertisingHandle(), parameters->GetOperation(),
+          parameters->GetFragmentPreference(), advertising_data));
 }
 
 // Replace the device names in the GAP entries of the periodic advertising
 // data.
 std::vector<uint8_t> PcapFilter::FilterLeSetPeriodicAdvertisingData(
         bluetooth::hci::CommandView& command) {
-  auto parameters = LeSetPeriodicAdvertisingDataView::Create(command);
-  ASSERT(parameters.IsValid());
+  auto parameters = LeSetPeriodicAdvertisingDataView::Decode(command);
+  ASSERT(parameters.has_value());
 
-  std::vector<uint8_t> advertising_data = parameters.GetAdvertisingData();
+  std::vector<uint8_t> advertising_data = parameters->GetAdvertisingData();
   FilterGapData(advertising_data);
-  return LeSetPeriodicAdvertisingDataBuilder::Create(parameters.GetAdvertisingHandle(),
-                                                     parameters.GetOperation(), advertising_data)
-          ->SerializeToBytes();
+  return EncodePacket(LeSetPeriodicAdvertisingDataBuilder(
+          parameters->GetAdvertisingHandle(), parameters->GetOperation(), advertising_data));
 }
 
 // Replace the local device name in the read local name complete event.
 std::vector<uint8_t> PcapFilter::FilterReadLocalNameComplete(
         bluetooth::hci::CommandCompleteView& command_complete) {
-  auto parameters = ReadLocalNameCompleteView::Create(command_complete);
-  ASSERT(parameters.IsValid());
+  auto parameters = ReadLocalNameCompleteView::Decode(command_complete);
+  ASSERT(parameters.has_value());
 
-  std::array<uint8_t, 248> local_name = parameters.GetLocalName();
-  if (parameters.GetStatus() == ErrorCode::SUCCESS) {
+  std::array<uint8_t, 248> local_name = parameters->GetLocalName();
+  if (parameters->GetStatus() == ErrorCode::SUCCESS) {
     local_name = ChangeDeviceName(local_name);
   }
 
-  return ReadLocalNameCompleteBuilder::Create(parameters.GetNumHciCommandPackets(),
-                                              parameters.GetStatus(), local_name)
-          ->SerializeToBytes();
+  return EncodePacket(ReadLocalNameCompleteBuilder(parameters->GetNumHciCommandPackets(),
+                                                   parameters->GetStatus(), local_name));
 }
 
 // Replace the device names in the GAP entries of the extended inquiry response.
 std::vector<uint8_t> PcapFilter::FilterReadExtendedInquiryResponseComplete(
         bluetooth::hci::CommandCompleteView& command_complete) {
-  auto parameters = ReadExtendedInquiryResponseCompleteView::Create(command_complete);
-  ASSERT(parameters.IsValid());
+  auto parameters = ReadExtendedInquiryResponseCompleteView::Decode(command_complete);
+  ASSERT(parameters.has_value());
 
-  std::array<uint8_t, 240> extended_inquiry_response = parameters.GetExtendedInquiryResponse();
-  if (parameters.GetStatus() == ErrorCode::SUCCESS) {
+  std::array<uint8_t, 240> extended_inquiry_response = parameters->GetExtendedInquiryResponse();
+  if (parameters->GetStatus() == ErrorCode::SUCCESS) {
     FilterGapData(extended_inquiry_response.data(), extended_inquiry_response.size());
   }
 
-  return ReadExtendedInquiryResponseCompleteBuilder::Create(
-                 parameters.GetNumHciCommandPackets(), parameters.GetStatus(),
-                 parameters.GetFecRequired(), extended_inquiry_response)
-          ->SerializeToBytes();
+  return EncodePacket(ReadExtendedInquiryResponseCompleteBuilder(
+          parameters->GetNumHciCommandPackets(), parameters->GetStatus(),
+          parameters->GetFecRequired(), extended_inquiry_response));
 }
 
 // Replace the remote device name in the remote name request complete event.
 std::vector<uint8_t> PcapFilter::FilterRemoteNameRequestComplete(bluetooth::hci::EventView& event) {
-  auto parameters = RemoteNameRequestCompleteView::Create(event);
-  ASSERT(parameters.IsValid());
+  auto parameters = RemoteNameRequestCompleteView::Decode(event);
+  ASSERT(parameters.has_value());
 
-  std::array<uint8_t, 248> remote_name = parameters.GetRemoteName();
-  if (parameters.GetStatus() == ErrorCode::SUCCESS) {
+  std::array<uint8_t, 248> remote_name = parameters->GetRemoteName();
+  if (parameters->GetStatus() == ErrorCode::SUCCESS) {
     remote_name = ChangeDeviceName(remote_name);
   }
 
-  return RemoteNameRequestCompleteBuilder::Create(parameters.GetStatus(), parameters.GetBdAddr(),
-                                                  remote_name)
-          ->SerializeToBytes();
+  return EncodePacket(RemoteNameRequestCompleteBuilder(parameters->GetStatus(),
+                                                       parameters->GetBdAddr(), remote_name));
 }
 
 // Replace the device names in the GAP entries in the extended inquiry result.
 std::vector<uint8_t> PcapFilter::FilterExtendedInquiryResult(bluetooth::hci::EventView& event) {
-  auto parameters = ExtendedInquiryResultView::Create(event);
-  ASSERT(parameters.IsValid());
+  auto parameters = ExtendedInquiryResultView::Decode(event);
+  ASSERT(parameters.has_value());
 
-  std::array<uint8_t, 240> extended_inquiry_response = parameters.GetExtendedInquiryResponse();
+  std::array<uint8_t, 240> extended_inquiry_response = parameters->GetExtendedInquiryResponse();
   FilterGapData(extended_inquiry_response.data(), extended_inquiry_response.size());
-  return ExtendedInquiryResultBuilder::Create(
-                 parameters.GetAddress(), parameters.GetPageScanRepetitionMode(),
-                 parameters.GetClassOfDevice(), parameters.GetClockOffset(), parameters.GetRssi(),
-                 extended_inquiry_response)
-          ->SerializeToBytes();
+  return EncodePacket(ExtendedInquiryResultBuilder(
+          parameters->GetAddress(), parameters->GetPageScanRepetitionMode(),
+          parameters->GetClassOfDevice(), parameters->GetClockOffset(), parameters->GetRssi(),
+          extended_inquiry_response));
 }
 
 // Replace the device names in the GAP entries in the advertising report.
 std::vector<uint8_t> PcapFilter::FilterLeAdvertisingReport(bluetooth::hci::LeMetaEventView& event) {
-  auto parameters = LeAdvertisingReportView::Create(event);
-  ASSERT(parameters.IsValid());
+  auto parameters = LeAdvertisingReportView::Decode(event);
+  ASSERT(parameters.has_value());
 
-  std::vector<LeAdvertisingResponse> responses = parameters.GetResponses();
+  std::vector<LeAdvertisingResponse> responses = parameters->GetResponses();
   for (auto& response : responses) {
     FilterGapData(response.advertising_data_);
   }
 
-  return LeAdvertisingReportBuilder::Create(responses)->SerializeToBytes();
+  return EncodePacket(LeAdvertisingReportBuilder(responses));
 }
 
 // Replace the device names in the GAP entries in the extended advertising
 // report.
 std::vector<uint8_t> PcapFilter::FilterLeExtendedAdvertisingReport(
         bluetooth::hci::LeMetaEventView& event) {
-  auto parameters = LeExtendedAdvertisingReportView::Create(event);
-  ASSERT(parameters.IsValid());
+  auto parameters = LeExtendedAdvertisingReportView::Decode(event);
+  ASSERT(parameters.has_value());
 
-  std::vector<LeExtendedAdvertisingResponse> responses = parameters.GetResponses();
+  std::vector<LeExtendedAdvertisingResponse> responses = parameters->GetResponses();
   for (auto& response : responses) {
     FilterGapData(response.advertising_data_);
   }
 
-  return LeExtendedAdvertisingReportBuilder::Create(responses)->SerializeToBytes();
+  return EncodePacket(LeExtendedAdvertisingReportBuilder(responses));
 }
 
 // Generate a device name of the specified length.

@@ -57,7 +57,7 @@ void Beacon::Tick() {
   std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
   if ((now - advertising_last_) >= advertising_interval_) {
     advertising_last_ = now;
-    SendLinkLayerPacket(LeLegacyAdvertisingPduBuilder::Create(
+    SendLinkLayerPacket(LeLegacyAdvertisingPduBuilder(
                                 address_, Address::kEmpty, AddressType::PUBLIC, AddressType::PUBLIC,
                                 advertising_type_,
                                 std::vector(advertising_data_.begin(), advertising_data_.end())),
@@ -71,7 +71,7 @@ void Beacon::ReceiveLinkLayerPacket(LinkLayerPacketView packet, Phy::Type /*type
       (advertising_type_ == LegacyAdvertisingType::ADV_IND ||
        advertising_type_ == LegacyAdvertisingType::ADV_SCAN_IND)) {
     SendLinkLayerPacket(
-            LeScanResponseBuilder::Create(
+            LeScanResponseBuilder(
                     address_, packet.GetSourceAddress(), AddressType::PUBLIC,
                     std::vector(scan_response_data_.begin(), scan_response_data_.end())),
             Phy::Type::LOW_ENERGY);
