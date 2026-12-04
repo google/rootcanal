@@ -78,6 +78,7 @@ public:
   void ReceiveLinkLayerPacket(model::packets::LinkLayerPacketView incoming, Phy::Type type,
                               int8_t rssi) override;
 
+  void SetAddress(Address address) override;
   void Tick() override;
   void Close() override;
 
@@ -645,6 +646,9 @@ private:
   // Flag set to true after the HCI Reset command has been received
   // the first time.
   bool controller_reset_{false};
+
+  // Default BD_ADDR configured via SetAddress(), restored by WRITE_BD_ADDR(00:00:00:00:00:00).
+  Address default_address_{};
 
   // Map command opcodes to the corresponding bit index in the
   // supported command mask.

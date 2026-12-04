@@ -69,3 +69,97 @@ class Test(ControllerTest):
                 payload=[1, 2, 3],
             )
         )
+
+    # Verify that rootcanal correctly implements RootcanalWriteBdAddr and
+    # resets to default_address when given 00:00:00:00:00:00.
+    async def test_write_bd_addr(self):
+        host_provided_address = hci.Address("66:55:44:33:22:11")
+        second_address = hci.Address("11:22:33:44:55:66")
+        zero_address = hci.Address("00:00:00:00:00:00")
+
+        self.controller.send_cmd(hci.ReadBdAddr())
+        evt = await self.expect_cmd_complete(hci.ReadBdAddrComplete)
+        default_address = evt.bd_addr
+        self.assertNotIn(
+            default_address,
+            (host_provided_address, second_address, zero_address),
+            "default_address collides with test addresses; update hardcoded values.",
+        )
+
+        # Passing 00:00:00:00:00:00 before any override keeps default_address.
+        self.controller.send_cmd(hci.RootcanalWriteBdAddr(bd_addr=zero_address))
+        await self.expect_evt(
+            hci.RootcanalCommandComplete(
+                status=ErrorCode.SUCCESS,
+                num_hci_command_packets=1,
+                subop_code=hci.RootcanalOpCode.WRITE_BD_ADDR,
+            )
+        )
+
+        self.controller.send_cmd(hci.ReadBdAddr())
+        await self.expect_evt(
+            hci.ReadBdAddrComplete(
+                status=ErrorCode.SUCCESS,
+                num_hci_command_packets=1,
+                bd_addr=default_address,
+            )
+        )
+
+        # Set a host-provided address.
+        self.controller.send_cmd(
+            hci.RootcanalWriteBdAddr(bd_addr=host_provided_address)
+        )
+        await self.expect_evt(
+            hci.RootcanalCommandComplete(
+                status=ErrorCode.SUCCESS,
+                num_hci_command_packets=1,
+                subop_code=hci.RootcanalOpCode.WRITE_BD_ADDR,
+            )
+        )
+
+        self.controller.send_cmd(hci.ReadBdAddr())
+        await self.expect_evt(
+            hci.ReadBdAddrComplete(
+                status=ErrorCode.SUCCESS,
+                num_hci_command_packets=1,
+                bd_addr=host_provided_address,
+            )
+        )
+
+        # Overwrite with a second address without clobbering default_address.
+        self.controller.send_cmd(hci.RootcanalWriteBdAddr(bd_addr=second_address))
+        await self.expect_evt(
+            hci.RootcanalCommandComplete(
+                status=ErrorCode.SUCCESS,
+                num_hci_command_packets=1,
+                subop_code=hci.RootcanalOpCode.WRITE_BD_ADDR,
+            )
+        )
+
+        self.controller.send_cmd(hci.ReadBdAddr())
+        await self.expect_evt(
+            hci.ReadBdAddrComplete(
+                status=ErrorCode.SUCCESS,
+                num_hci_command_packets=1,
+                bd_addr=second_address,
+            )
+        )
+
+        # Passing 00:00:00:00:00:00 restores default_address.
+        self.controller.send_cmd(hci.RootcanalWriteBdAddr(bd_addr=zero_address))
+        await self.expect_evt(
+            hci.RootcanalCommandComplete(
+                status=ErrorCode.SUCCESS,
+                num_hci_command_packets=1,
+                subop_code=hci.RootcanalOpCode.WRITE_BD_ADDR,
+            )
+        )
+
+        self.controller.send_cmd(hci.ReadBdAddr())
+        await self.expect_evt(
+            hci.ReadBdAddrComplete(
+                status=ErrorCode.SUCCESS,
+                num_hci_command_packets=1,
+                bd_addr=default_address,
+            )
+        )

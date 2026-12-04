@@ -85,6 +85,11 @@ void DualModeController::ReceiveLinkLayerPacket(model::packets::LinkLayerPacketV
   }
 }
 
+void DualModeController::SetAddress(Address address) {
+  Device::SetAddress(address);
+  default_address_ = address;
+}
+
 void DualModeController::Tick() {
   bredr_controller_.Tick();
   le_controller_.Tick();
@@ -107,7 +112,7 @@ DualModeController::DualModeController(ControllerProperties properties)
     : properties_(std::move(properties)), random_generator_(id_) {
   Address public_address{};
   ASSERT(Address::FromString("3C:5A:B4:04:05:06", public_address));
-  SetAddress(public_address);
+  DualModeController::SetAddress(public_address);
 
   // Default invalid packet handler will abort the controller
   // when receiving an invalid packet.
@@ -2859,6 +2864,14 @@ void DualModeController::RootcanalCommand(CommandView command) {
                                                              broadcast_flag, std::move(payload)));
               });
 
+      break;
+    }
+    case RootcanalOpCode::WRITE_BD_ADDR: {
+      auto subcommand_view = bluetooth::hci::RootcanalWriteBdAddrView::Create(command_view);
+      CHECK_PACKET_VIEW(subcommand_view);
+
+      Address bd_addr = subcommand_view.GetBdAddr();
+      Device::SetAddress(bd_addr == Address::kEmpty ? default_address_ : bd_addr);
       break;
     }
     default: {

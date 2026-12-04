@@ -6498,6 +6498,7 @@ enum GapDataType : 8 {
 enum RootcanalOpCode : 8 {
   SEND_HCI_EVENT = 0x01,
   SEND_HCI_ACL_DATA = 0x02,
+  WRITE_BD_ADDR = 0x03,
 }
 
 packet RootcanalCommand : Command (op_code = ROOTCANAL_OPCODE) {
@@ -6522,6 +6523,12 @@ packet RootcanalSendHciAclData : RootcanalCommand (subop_code = SEND_HCI_ACL_DAT
   broadcast_flag : BroadcastFlag,
   _size_(_payload_) : 16,
   _payload_,
+}
+
+// Write the controller's BD_ADDR. Passing 00:00:00:00:00:00 resets to the
+// default address.
+packet RootcanalWriteBdAddr : RootcanalCommand (subop_code = WRITE_BD_ADDR) {
+  bd_addr : Address,
 }
 
 // -----------------------------------------------------------------------------
