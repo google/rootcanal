@@ -4555,13 +4555,6 @@ LeController::LeController(const Address& address, const ControllerProperties& p
                     return true;
                   },
 
-          .is_sync_handle_valid =
-                  [](void* user, uint16_t sync_handle) {
-                    auto controller = static_cast<LeController*>(user);
-                    return controller->synchronized_.find(sync_handle) !=
-                           controller->synchronized_.end();
-                  },
-
           .get_sync_big_info =
                   [](void* user, uint16_t sync_handle, uint8_t* num_bis, uint8_t* nse,
                      uint16_t* iso_interval, uint8_t* bn, uint8_t* pto, uint8_t* irc,
@@ -4590,19 +4583,39 @@ LeController::LeController(const Address& address, const ControllerProperties& p
                     return false;
                   },
 
+          .get_sync_advertiser =
+                  [](void* user, uint16_t sync_handle, uint8_t (*advertiser_address)[6],
+                     uint8_t* advertising_sid) {
+                    auto controller = static_cast<LeController*>(user);
+                    auto it = controller->synchronized_.find(sync_handle);
+                    if (it == controller->synchronized_.end()) {
+                      return false;
+                    }
+                    Address const& address = it->second.advertiser_address;
+                    std::copy(address.data(), address.data() + 6,
+                              reinterpret_cast<uint8_t*>(advertiser_address));
+                    *advertising_sid = it->second.advertising_sid;
+                    return true;
+                  },
+
           .send_big_terminate_ind =
                   [](void* user, uint8_t advertising_handle, uint8_t reason) {
                     auto controller = static_cast<LeController*>(user);
                     Address source = controller->address_;
+                    model::packets::AddressType source_type = model::packets::AddressType::PUBLIC;
                     uint8_t sid = 0;
                     auto it = controller->extended_advertisers_.find(advertising_handle);
                     if (it != controller->extended_advertisers_.end()) {
-                      source = it->second.GetAdvertisingAddress().GetAddress();
+                      AddressWithType advertiser_address = it->second.GetAdvertisingAddress();
+                      source = advertiser_address.GetAddress();
+                      source_type = static_cast<model::packets::AddressType>(
+                              advertiser_address.GetAddressType());
                       sid = it->second.advertising_sid;
                     }
                     controller->SendLeLinkLayerPacket(
                             model::packets::LlBigTerminateIndBuilder::Create(
-                                    source, bluetooth::hci::Address::kEmpty, sid, reason, 0));
+                                    source, bluetooth::hci::Address::kEmpty, source_type, sid,
+                                    reason, 0));
                   }};
 
   ll_.reset(link_layer_create(controller_ops_));
@@ -5851,10 +5864,12 @@ void LeController::IncomingLePeriodicAdvertisingPdu(model::packets::LinkLayerPac
                 static_cast<bluetooth::hci::Enable>(big_info.framing_),
                 static_cast<bluetooth::hci::Enable>(big_info.encryption_)));
       }
-    } else if (sync.big_info.has_value()) {
-      // BIG has been terminated by the Broadcaster!
-      link_layer_big_sync_lost(ll_.get(), sync.sync_handle,
-                               static_cast<uint8_t>(ErrorCode::REMOTE_USER_TERMINATED_CONNECTION));
+    } else {
+      // BIG has been terminated by the Broadcaster (or was never present).
+      link_layer_big_sync_lost(
+              ll_.get(), reinterpret_cast<const uint8_t (*)[6]>(sync.advertiser_address.data()),
+              sync.advertising_sid,
+              static_cast<uint8_t>(ErrorCode::REMOTE_USER_TERMINATED_CONNECTION));
       sync.big_info = std::nullopt;
     }
     return;  // Only match one established sync.
@@ -5932,31 +5947,31 @@ void LeController::IncomingLlBigTerminateInd(model::packets::LinkLayerPacketView
   if (!pdu.IsValid()) {
     return;
   }
-  Address source_address = incoming.GetSourceAddress();
+  AddressWithType source_address{incoming.GetSourceAddress(),
+                                 static_cast<AddressType>(pdu.GetAdvertisingAddressType())};
   uint8_t sid = pdu.GetSid();
   uint8_t reason = pdu.GetReason();
   uint16_t instant = pdu.GetInstant();
 
-  AddressType source_type = ((source_address.data()[5] & 0xc0) == 0x40)
-                                    ? AddressType::RANDOM_DEVICE_ADDRESS
-                                    : AddressType::PUBLIC_DEVICE_ADDRESS;
-  AddressWithType source_with_type{source_address, source_type};
   Address resolved_source =
-          ResolvePrivateAddress(source_with_type).value_or(source_with_type).GetAddress();
+          ResolvePrivateAddress(source_address).value_or(source_address).GetAddress();
+  bool big_sync_terminated = link_layer_big_sync_lost(
+          ll_.get(), reinterpret_cast<const uint8_t (*)[6]>(resolved_source.data()), sid, reason);
 
+  bool cleared_big_info = false;
   for (auto& [_, sync] : synchronized_) {
-    if (sync.big_info.has_value()) {
-      if ((sync.advertiser_address == source_address ||
-           sync.advertiser_address == resolved_source) &&
-          sync.advertising_sid == sid) {
-        INFO(id_,
-             "Received LL_BIG_TERMINATE_IND from {} (sid: {}, reason: 0x{:x}, "
-             "instant: {})",
-             source_address, sid, reason, instant);
-        link_layer_big_sync_lost(ll_.get(), sync.sync_handle, reason);
-        sync.big_info = std::nullopt;
-      }
+    if (sync.big_info.has_value() && sync.advertiser_address == resolved_source &&
+        sync.advertising_sid == sid) {
+      sync.big_info = std::nullopt;
+      cleared_big_info = true;
     }
+  }
+
+  if (big_sync_terminated || cleared_big_info) {
+    INFO(id_,
+         "Received LL_BIG_TERMINATE_IND from {} (sid: {}, reason: 0x{:x}, "
+         "instant: {})",
+         source_address, sid, reason, instant);
   }
 }
 
@@ -5982,13 +5997,24 @@ void LeController::IncomingLeBroadcastIsochronousPdu(LinkLayerPacketView incomin
   ASSERT(pdu.IsValid());
   auto data = pdu.GetData();
   auto packet = std::vector(data.begin(), data.end());
-  uint8_t big_id = pdu.GetBigId();
+  // The BIG is identified by the advertising address and the advertising SID
+  // of its periodic advertising train. The BIG_Handle is local to each
+  // controller and cannot be used to match the PDU.
+  AddressWithType source_address{incoming.GetSourceAddress(),
+                                 static_cast<AddressType>(pdu.GetAdvertisingAddressType())};
+  uint8_t advertising_sid = pdu.GetAdvertisingSid();
   uint8_t bis_id = pdu.GetBisId();
   uint16_t bis_connection_handle = 0;
   uint16_t iso_sdu_length = packet.size();
 
-  if (!link_layer_get_bis_connection_handle(ll_.get(), big_id, bis_id, &bis_connection_handle)) {
-    INFO(id_, "Ignoring BIS pdu since BIG big_id={} bis_id={} is not synchronized", big_id, bis_id);
+  Address resolved_source =
+          ResolvePrivateAddress(source_address).value_or(source_address).GetAddress();
+
+  if (!link_layer_get_bis_connection_handle(
+              ll_.get(), reinterpret_cast<const uint8_t (*)[6]>(resolved_source.data()),
+              advertising_sid, bis_id, &bis_connection_handle)) {
+    INFO(id_, "Ignoring BIS pdu since BIG {} sid={} bis_id={} is not synchronized", source_address,
+         advertising_sid, bis_id);
     return;
   }
 
@@ -6272,9 +6298,14 @@ void LeController::HandleIso(bluetooth::hci::IsoView iso) {
         return;
       }
 
+      // The BIG is identified over the air by the advertising address and
+      // the advertising SID of its periodic advertising train.
       SendLeLinkLayerPacket(model::packets::LeBroadcastIsochronousPduBuilder::Create(
-              advertiser->second.advertising_address.GetAddress(), Address::kEmpty, big_id, bis_id,
-              packet_sequence_number, std::move(iso_sdu_)));
+              advertiser->second.advertising_address.GetAddress(), Address::kEmpty,
+              static_cast<model::packets::AddressType>(
+                      advertiser->second.advertising_address.GetAddressType()),
+              advertiser->second.advertising_sid, bis_id, packet_sequence_number,
+              std::move(iso_sdu_)));
       iso_sdu_.clear();
     }
   } else {

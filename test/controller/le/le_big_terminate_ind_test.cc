@@ -142,7 +142,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesSourceAddress) {
 
   // Send LL_BIG_TERMINATE_IND from peer advertiser address with matching sid
   auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
-          peer_address, Address::kEmpty, 0x01 /* sid */,
+          peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x01 /* sid */,
           0x16 /* reason: Remote User Terminated Connection */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
 
@@ -190,7 +190,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesResolvedIdentityAdd
 
   // Send LL_BIG_TERMINATE_IND from peer RPA
   auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
-          peer_rpa, Address::kEmpty, 0x01 /* sid */,
+          peer_rpa, Address::kEmpty, model::packets::AddressType::RANDOM, 0x01 /* sid */,
           0x16 /* reason: Remote User Terminated Connection */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
 
@@ -238,7 +238,7 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMatchesRandomIdentityAddre
 
   // Send LL_BIG_TERMINATE_IND from peer RPA
   auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
-          peer_rpa, Address::kEmpty, 0x01 /* sid */,
+          peer_rpa, Address::kEmpty, model::packets::AddressType::RANDOM, 0x01 /* sid */,
           0x16 /* reason: Remote User Terminated Connection */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
 
@@ -259,7 +259,8 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMismatchedAddressIgnored) 
 
   // Send LL_BIG_TERMINATE_IND from an unrelated address
   auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
-          other_address, Address::kEmpty, 0x01 /* sid */, 0x16 /* reason */, 0 /* instant */);
+          other_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x01 /* sid */,
+          0x16 /* reason */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
 }
 
@@ -270,7 +271,8 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndMismatchedSidIgnored) {
 
   // Send LL_BIG_TERMINATE_IND with mismatched sid (0x02 instead of 0x01)
   auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
-          peer_address, Address::kEmpty, 0x02 /* sid */, 0x16 /* reason */, 0 /* instant */);
+          peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x02 /* sid */,
+          0x16 /* reason */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
 }
 
@@ -280,7 +282,8 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndWithoutBigInfoIgnored) {
 
   // Send LL_BIG_TERMINATE_IND when no BIG Info has been established
   auto terminate_ind = model::packets::LlBigTerminateIndBuilder::Create(
-          peer_address, Address::kEmpty, 0x01 /* sid */, 0x16 /* reason */, 0 /* instant */);
+          peer_address, Address::kEmpty, model::packets::AddressType::PUBLIC, 0x01 /* sid */,
+          0x16 /* reason */, 0 /* instant */);
   controller_.IncomingPacket(FromBuilder(std::move(terminate_ind)), -90);
 }
 
@@ -300,7 +303,8 @@ TEST_F(LeBigTerminateIndTest, ReceiveLlBigTerminateIndInvalidPacket) {
           0,
           0,  // Destination Address (6 bytes)
           static_cast<uint8_t>(model::packets::PacketType::LL_BIG_TERMINATE_IND),  // Type (1 byte)
-          // Missing full payload: sid (1 byte), reason (1 byte), instant (2 bytes)
+          // Missing full payload: advertising_address_type (1 byte), sid (1 byte), reason (1 byte),
+          // instant (2 bytes)
   };
   auto data = std::make_shared<std::vector<uint8_t>>(std::move(invalid_bytes));
   auto packet_view = model::packets::LinkLayerPacketView::Create(pdl::packet::slice(data));

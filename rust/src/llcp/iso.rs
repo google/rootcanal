@@ -106,7 +106,11 @@ pub struct BigConfig {
 #[derive(Clone, Debug, Default)]
 struct BigSyncConfig {
     big_handle: u8,
-    sync_handle: u16,
+    // Advertising address and advertising SID of the periodic advertising
+    // train of the BIG. They identify the BIG over the air, also after
+    // the periodic advertising sync is lost or terminated.
+    advertiser_address: hci::Address,
+    advertising_sid: u8,
     bis_numbers: Vec<u8>,
 }
 
@@ -550,6 +554,25 @@ impl IsoManager {
             .map(|(handle, _)| handle)
             .next()
             .cloned()
+    }
+
+    /// Returns the connection handle of the BIS `bis_id` in the synchronized
+    /// BIG identified by `advertiser_address` and `advertising_sid`.
+    pub fn get_synchronized_bis_connection_handle(
+        &self,
+        advertiser_address: hci::Address,
+        advertising_sid: u8,
+        bis_id: u8,
+    ) -> Option<u16> {
+        let big_handle = self
+            .big_sync_config
+            .values()
+            .find(|config| {
+                config.advertiser_address == advertiser_address
+                    && config.advertising_sid == advertising_sid
+            })?
+            .big_handle;
+        self.get_bis_connection_handle(|bis| bis.big_handle == big_handle && bis.bis_id == bis_id)
     }
 
     pub fn get_cis(&self, cis_connection_handle: u16) -> Option<&Cis> {
@@ -1725,22 +1748,31 @@ impl IsoManager {
         // 5. Validate Sync_Handle State (Existence)
         // Spec: "If the Sync_Handle does not exist, the Controller shall return
         // the error code Unknown Advertising Identifier (0x42)."
-        if !self.ops.is_sync_handle_valid(sync_handle) {
-            println!("LE BIG Create Sync: Sync_Handle 0x{:04X} does not exist", sync_handle);
-            self.send_hci_event(command_status(hci::ErrorCode::UnknownAdvertisingIdentifier));
-            return;
-        }
+        let (advertiser_address, advertising_sid) = match self.ops.get_sync_advertiser(sync_handle)
+        {
+            Some(advertiser) => advertiser,
+            None => {
+                println!("LE BIG Create Sync: Sync_Handle 0x{:04X} does not exist", sync_handle);
+                self.send_hci_event(command_status(hci::ErrorCode::UnknownAdvertisingIdentifier));
+                return;
+            }
+        };
 
-        // 6. Validate Sync_Handle State (In Use)
+        // 6. Validate BIG State (In Use)
         // Spec: "If the Controller is already synchronized to the BIG specified by
         // Sync_Handle, it shall return an error which should use the error code
         // Command Disallowed (0x0C)."
-        if self
-            .big_sync_config
-            .values()
-            .any(|config| config.sync_handle == sync_handle)
-        {
-            println!("LE BIG Create Sync: Sync_Handle 0x{:04X} is already in use", sync_handle);
+        // The BIG stays synchronized when the periodic advertising sync is lost, so
+        // match by (advertiser_address, advertising_sid) rather than Sync_Handle,
+        // which may be reallocated to another periodic advertising train.
+        if self.big_sync_config.values().any(|config| {
+            config.advertiser_address == advertiser_address
+                && config.advertising_sid == advertising_sid
+        }) {
+            println!(
+                "LE BIG Create Sync: BIG ({}, sid={}) is already in use",
+                advertiser_address, advertising_sid
+            );
             self.send_hci_event(command_status(hci::ErrorCode::CommandDisallowed));
             return;
         }
@@ -1784,7 +1816,12 @@ impl IsoManager {
 
         self.big_sync_config.insert(
             big_handle,
-            BigSyncConfig { big_handle, sync_handle, bis_numbers: bis.clone() },
+            BigSyncConfig {
+                big_handle,
+                advertiser_address,
+                advertising_sid,
+                bis_numbers: bis.clone(),
+            },
         );
 
         // In RootCanal, we can immediately establish the BIG Sync.
@@ -2451,19 +2488,26 @@ impl IsoManager {
             .send_big_terminate_ind(big.advertising_handle, reason.into());
     }
 
-    pub fn big_sync_lost(&mut self, sync_handle: u16, reason: hci::ErrorCode) {
-        let sync_key = self
+    pub fn big_sync_lost(
+        &mut self,
+        advertiser_address: hci::Address,
+        advertising_sid: u8,
+        reason: hci::ErrorCode,
+    ) -> Option<()> {
+        let big_handle = self
             .big_sync_config
             .iter()
-            .find(|(_, config)| config.sync_handle == sync_handle)
-            .map(|(&key, _)| key);
+            .find(|(_, config)| {
+                config.advertiser_address == advertiser_address
+                    && config.advertising_sid == advertising_sid
+            })
+            .map(|(&key, _)| key)?;
 
-        if let Some(big_handle) = sync_key {
-            self.big_sync_config.remove(&big_handle);
-            self.bis_connections
-                .retain(|_, bis| bis.big_handle != big_handle);
-            self.send_hci_event(hci::LeBigSyncLost { big_handle, reason });
-        }
+        self.big_sync_config.remove(&big_handle);
+        self.bis_connections
+            .retain(|_, bis| bis.big_handle != big_handle);
+        self.send_hci_event(hci::LeBigSyncLost { big_handle, reason });
+        Some(())
     }
 }
 

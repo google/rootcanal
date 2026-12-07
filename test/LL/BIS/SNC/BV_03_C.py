@@ -246,6 +246,7 @@ class Test(ControllerTest):
             ll.LlBigTerminateInd(
                 source_address=peer_address,
                 destination_address=Address("00:00:00:00:00:00"),
+                advertising_address_type=ll.AddressType.PUBLIC,
                 sid=0x01,
                 reason=int(ErrorCode.REMOTE_USER_TERMINATED_CONNECTION),
                 instant=0x0000,

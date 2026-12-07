@@ -108,8 +108,16 @@ packet LeConnectedIsochronousPdu : LinkLayerPacket (type = LE_CONNECTED_ISOCHRON
   data: 8[],
 }
 
+enum AddressType : 8 {
+  PUBLIC = 0,
+  RANDOM = 1,
+  PUBLIC_IDENTITY = 2,
+  RANDOM_IDENTITY = 3,
+}
+
 packet LeBroadcastIsochronousPdu : LinkLayerPacket (type = LE_BROADCAST_ISOCHRONOUS_PDU) {
-  big_id: 8,
+  advertising_address_type: AddressType,
+  advertising_sid: 8,
   bis_id: 8,
   sequence_number: 16,
   data: 8[],
@@ -154,13 +162,6 @@ packet InquiryResponseWithRssi : BasicInquiryResponse (inquiry_type = RSSI)  {
 packet ExtendedInquiryResponse : BasicInquiryResponse (inquiry_type = EXTENDED)  {
   rssi: 8,
   extended_inquiry_response : 8[240],
-}
-
-enum AddressType : 8 {
-  PUBLIC = 0,
-  RANDOM = 1,
-  PUBLIC_IDENTITY = 2,
-  RANDOM_IDENTITY = 3,
 }
 
 // Legacy advertising PDU types.
@@ -667,6 +668,7 @@ packet LlPeriodicSyncInd : LinkLayerPacket (type = LL_PERIODIC_SYNC_IND) {
 }
 
 packet LlBigTerminateInd : LinkLayerPacket (type = LL_BIG_TERMINATE_IND) {
+    advertising_address_type: AddressType,
     sid: 8,
     reason: 8,
     instant: 16,

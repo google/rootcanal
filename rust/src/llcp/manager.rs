@@ -34,6 +34,8 @@ pub struct LinkLayer {
 pub enum LinkLayerError {
     #[error("Unknown peer")]
     UnknownPeer,
+    #[error("Unknown BIG")]
+    UnknownBig,
     #[error("Link already exists")]
     LinkAlreadyExists,
     #[error("Unhandled HCI packet")]
@@ -84,11 +86,13 @@ impl LinkLayer {
 
     pub fn big_sync_lost(
         &mut self,
-        sync_handle: u16,
+        advertiser_address: hci::Address,
+        advertising_sid: u8,
         reason: hci::ErrorCode,
     ) -> Result<(), LinkLayerError> {
-        self.iso.big_sync_lost(sync_handle, reason);
-        Ok(())
+        self.iso
+            .big_sync_lost(advertiser_address, advertising_sid, reason)
+            .ok_or(LinkLayerError::UnknownBig)
     }
 
     pub fn tick(&mut self) {}
@@ -147,9 +151,14 @@ impl LinkLayer {
             .get_cis_connection_handle(|cis| cis.cig_id == cig_id && cis.cis_id == cis_id)
     }
 
-    pub fn get_bis_connection_handle(&self, big_id: u8, bis_id: u8) -> Option<u16> {
+    pub fn get_bis_connection_handle(
+        &self,
+        advertiser_address: hci::Address,
+        advertising_sid: u8,
+        bis_id: u8,
+    ) -> Option<u16> {
         self.iso
-            .get_bis_connection_handle(|bis| bis.big_handle == big_id && bis.bis_id == bis_id)
+            .get_synchronized_bis_connection_handle(advertiser_address, advertising_sid, bis_id)
     }
 
     pub fn get_cis(&self, cis_connection_handle: u16) -> Option<&iso::Cis> {

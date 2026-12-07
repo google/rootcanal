@@ -51,9 +51,6 @@ pub struct ControllerOps {
     ) -> bool,
     // SAFETY:
     // - `user` must be exactly the value `ControllerOps::user_pointer`.
-    is_sync_handle_valid: unsafe extern "C" fn(user: *mut (), sync_handle: u16) -> bool,
-    // SAFETY:
-    // - `user` must be exactly the value `ControllerOps::user_pointer`.
     // - `num_bis`, `nse`, `iso_interval`, `bn`, `pto`, `irc`, `max_pdu`,
     //   `sdu_interval`, `max_sdu`, `phy`, `framing`, `encryption` must be
     //   valid non-null pointers for writes.
@@ -72,6 +69,17 @@ pub struct ControllerOps {
         phy: *mut u8,
         framing: *mut u8,
         encryption: *mut u8,
+    ) -> bool,
+    // SAFETY:
+    // - `user` must be exactly the value `ControllerOps::user_pointer`.
+    // - `advertiser_address` and `advertising_sid` must be non-null, properly
+    //   aligned, non-overlapping pointers valid for writes of `[u8; 6]` and
+    //   `u8` respectively for the duration of the call.
+    get_sync_advertiser: unsafe extern "C" fn(
+        user: *mut (),
+        sync_handle: u16,
+        advertiser_address: *mut [u8; 6],
+        advertising_sid: *mut u8,
     ) -> bool,
     // SAFETY:
     // - `user` must be exactly the value `ControllerOps::user_pointer`.
@@ -166,15 +174,6 @@ impl ControllerOps {
         }
     }
 
-    pub(crate) fn is_sync_handle_valid(&self, sync_handle: u16) -> bool {
-        // SAFETY:
-        // - `self.user_pointer` is the value provided when the callbacks are registered.
-        //    The value is not manipulated in the rust module.
-        // - `self.is_sync_handle_valid` is a valid function pointer
-        //    enforced by requirements on ControllerOps.
-        unsafe { (self.is_sync_handle_valid)(self.user_pointer, sync_handle) }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_sync_big_info(
         &self,
@@ -218,6 +217,30 @@ impl ControllerOps {
                 encryption,
             )
         }
+    }
+
+    /// Returns the advertising address and the advertising SID of
+    /// the periodic advertising train `sync_handle`.
+    pub(crate) fn get_sync_advertiser(&self, sync_handle: u16) -> Option<(hci::Address, u8)> {
+        let mut advertiser_address = [0; 6];
+        let mut advertising_sid = 0;
+        // SAFETY:
+        // - `self.user_pointer` is the unmodified `ControllerOps::user_pointer`
+        //   provided when `ControllerOps` was constructed.
+        // - `&mut advertiser_address` and `&mut advertising_sid` coerce to
+        //   non-null, properly aligned, distinct stack pointers valid for
+        //   writes for the duration of the call.
+        // - `self.get_sync_advertiser` is a valid C callback pointer enforced
+        //   by requirements on `ControllerOps`.
+        let found = unsafe {
+            (self.get_sync_advertiser)(
+                self.user_pointer,
+                sync_handle,
+                &mut advertiser_address,
+                &mut advertising_sid,
+            )
+        };
+        found.then_some((hci::Address::from(&advertiser_address), advertising_sid))
     }
 }
 
@@ -403,21 +426,33 @@ pub unsafe extern "C" fn link_layer_remove_link(
 /// Returns true if successful
 /// # Arguments
 /// * `ll` - link layer pointer
-/// * `sync_handle` - periodic advertising sync train handle
+/// * `advertiser_address` - Advertising address of the BIG as array of 6 bytes
+/// * `advertising_sid` - Advertising SID of the BIG
 /// * `reason` - disconnect/termination reason code
 /// # Safety
-/// - This should be called from the thread of creation
-/// - `ll` must be a valid pointer
+/// The caller must ensure that:
+/// - This function is called on the thread where `ll` was created, with no
+///   concurrent or re-entrant borrows of `ll`.
+/// - `ll` is a live pointer previously returned by `link_layer_create` and not
+///   yet passed to `link_layer_destroy`.
+/// - `advertiser_address` is non-null, valid for reads of 6 initialized bytes
+///   for the duration of this call, and not concurrently mutated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn link_layer_big_sync_lost(
     ll: *const LinkLayer,
-    sync_handle: u16,
+    advertiser_address: *const [u8; 6],
+    advertising_sid: u8,
     reason: u8,
 ) -> bool {
     let mut ll = ManuallyDrop::new(unsafe { Rc::from_raw(ll) });
     let ll = Rc::get_mut(&mut ll).unwrap();
+    // SAFETY: By the caller `# Safety` contract, `advertiser_address` is
+    // non-null, aligned (alignment of `[u8; 6]` is 1), initialized, and valid
+    // for shared reads for the duration of this call.
+    let advertiser_address = hci::Address::from(unsafe { &*advertiser_address });
     let error_code = hci::ErrorCode::try_from(reason).unwrap_or(hci::ErrorCode::ConnectionTimeout);
-    ll.big_sync_lost(sync_handle, error_code).is_ok()
+    ll.big_sync_lost(advertiser_address, advertising_sid, error_code)
+        .is_ok()
 }
 
 /// Run the Link Manager procedures
@@ -518,28 +553,44 @@ pub unsafe extern "C" fn link_layer_get_cis_connection_handle(
         .is_some()
 }
 
-/// Query the connection handle for a BIS established with
-/// the input BIG and BIS identifiers.
+/// Query the connection handle for a BIS of the synchronized BIG
+/// identified by the input advertising address and advertising SID.
 /// Returns true if successful
 /// # Arguments
 /// * `ll` - link layer pointer
-/// * `big_id` - Identifier of the established BIG
-/// * `bis_id` - Identifier of the established BIS
-/// * `bis_connection_handle` - Returns the handle of the BIS if connected
+/// * `advertiser_address` - Advertising address of the BIG as array of 6 bytes
+/// * `advertising_sid` - Advertising SID of the BIG
+/// * `bis_id` - Identifier of the synchronized BIS
+/// * `bis_connection_handle` - Returns the handle of the BIS if synchronized
 /// # Safety
-/// - This should be called from the thread of creation
-/// - `ll` must be a valid pointer
-/// - `bis_connection_handle` must be a valid pointer
+/// The caller must ensure that:
+/// - This function is called on the thread where `ll` was created, with no
+///   concurrent or re-entrant borrows of `ll`.
+/// - `ll` is a live pointer previously returned by `link_layer_create` and not
+///   yet passed to `link_layer_destroy`.
+/// - `advertiser_address` is non-null, valid for reads of 6 initialized bytes
+///   for the duration of this call, and not concurrently mutated.
+/// - `bis_connection_handle` is non-null, properly aligned for `u16`, does not
+///   alias `ll` or `advertiser_address`, and is valid for writes for the
+///   duration of this call.
 #[no_mangle]
 pub unsafe extern "C" fn link_layer_get_bis_connection_handle(
     ll: *const LinkLayer,
-    big_id: u8,
+    advertiser_address: *const [u8; 6],
+    advertising_sid: u8,
     bis_id: u8,
     bis_connection_handle: *mut u16,
 ) -> bool {
     let mut ll = ManuallyDrop::new(unsafe { Rc::from_raw(ll) });
     let ll = Rc::get_mut(&mut ll).unwrap();
-    ll.get_bis_connection_handle(big_id, bis_id)
+    // SAFETY: By the caller `# Safety` contract, `advertiser_address` is
+    // non-null, aligned (alignment of `[u8; 6]` is 1), initialized, and valid
+    // for shared reads for the duration of this call.
+    let advertiser_address = hci::Address::from(unsafe { &*advertiser_address });
+    ll.get_bis_connection_handle(advertiser_address, advertising_sid, bis_id)
+        // SAFETY: By the caller `# Safety` contract, `bis_connection_handle`
+        // is non-null, aligned for `u16`, non-aliasing, and valid for writes
+        // for the duration of this call.
         .map(|handle| unsafe {
             *bis_connection_handle = handle;
         })

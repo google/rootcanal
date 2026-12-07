@@ -268,10 +268,13 @@ class Test(ControllerTest):
 
             # Expect Link Layer transmission.
             # Handle potential periodic advertising packets that might be sent concurrently.
+            # The BIG is identified by the advertising SID of its periodic advertising
+            # train, the BIG_Handle is local to the IUT.
             target_pdu = ll.LeBroadcastIsochronousPdu(
                 source_address=controller.address,
                 destination_address=Address("00:00:00:00:00:00"),
-                big_id=self.BIG_Handle,
+                advertising_address_type=ll.AddressType.PUBLIC,
+                advertising_sid=self.Advertising_SID,
                 bis_id=idx + 1,
                 sequence_number=self.Any,
                 data=payload,

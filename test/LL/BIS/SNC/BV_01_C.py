@@ -40,7 +40,9 @@ class Test(ControllerTest):
     Sync_Timeout = 0x0100
     Sync_CTE_Type = 0x00
 
-    BIG_Handle = 0x01
+    # The BIG_Handle is local to the IUT. Use a value different from the
+    # advertising SID, which identifies the BIG of the Lower Tester.
+    BIG_Handle = 0x02
     Encryption = hci.Enable.DISABLED
     Broadcast_Code = [0x00] * 16
     MSE = 0
@@ -338,7 +340,8 @@ class Test(ControllerTest):
                 ll.LeBroadcastIsochronousPdu(
                     source_address=peer_address,
                     destination_address=controller.address,
-                    big_id=self.BIG_Handle,
+                    advertising_address_type=ll.AddressType.PUBLIC,
+                    advertising_sid=self.Extended_Advertising_SID,
                     bis_id=1,
                     sequence_number=0,
                     data=b"\x01\x02\x03\x04",

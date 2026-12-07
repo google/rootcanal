@@ -37,11 +37,12 @@ struct ControllerOps {
   void (*send_lmp_packet)(void* user, const uint8_t (*to)[6], const uint8_t* data, uintptr_t len);
   void (*send_llcp_packet)(void* user, uint16_t handle, const uint8_t* data, uintptr_t len);
   bool (*get_advertiser_info)(void* user, uint8_t advertising_handle, bool* periodic_enabled);
-  bool (*is_sync_handle_valid)(void* user, uint16_t sync_handle);
   bool (*get_sync_big_info)(void* user, uint16_t sync_handle, uint8_t* num_bis, uint8_t* nse,
                             uint16_t* iso_interval, uint8_t* bn, uint8_t* pto, uint8_t* irc,
                             uint16_t* max_pdu, uint32_t* sdu_interval, uint16_t* max_sdu,
                             uint8_t* phy, uint8_t* framing, uint8_t* encryption);
+  bool (*get_sync_advertiser)(void* user, uint16_t sync_handle, uint8_t (*advertiser_address)[6],
+                              uint8_t* advertising_sid);
   void (*send_big_terminate_ind)(void* user, uint8_t advertising_handle, uint8_t reason);
 };
 
@@ -150,12 +151,15 @@ bool link_layer_remove_link(const LinkLayer* ll, uint16_t handle, uint8_t reason
 /// Returns true if successful
 /// # Arguments
 /// * `ll` - link layer pointer
-/// * `sync_handle` - periodic advertising sync train handle
+/// * `advertiser_address` - Advertising address of the BIG as array of 6 bytes
+/// * `advertising_sid` - Advertising SID of the BIG
 /// * `reason` - disconnect/termination reason code
 /// # Safety
 /// - This should be called from the thread of creation
 /// - `ll` must be a valid pointer
-bool link_layer_big_sync_lost(const LinkLayer* ll, uint16_t sync_handle, uint8_t reason);
+/// - `advertiser_address` must be valid for reads for 6 bytes
+bool link_layer_big_sync_lost(const LinkLayer* ll, const uint8_t (*advertiser_address)[6],
+                              uint8_t advertising_sid, uint8_t reason);
 
 /// Run the Link Manager procedures
 /// # Arguments
@@ -205,18 +209,22 @@ bool link_layer_ingest_llcp(const LinkLayer* ll, uint16_t handle, const uint8_t*
 bool link_layer_get_cis_connection_handle(const LinkLayer* ll, uint8_t cig_id, uint8_t cis_id,
                                           uint16_t* cis_connection_handle);
 
-/// Query the connection handle for a BIS established with
-/// the input BIG and BIS identifiers.
+/// Query the connection handle for a BIS of the synchronized BIG
+/// identified by the input advertising address and advertising SID.
 /// Returns true if successful
 /// # Arguments
 /// * `ll` - link layer pointer
-/// * `big_id` - Identifier of the established BIG
-/// * `bis_id` - Identifier of the established BIS
-/// * `bis_connection_handle` - Returns the handle of the BIS if connected
+/// * `advertiser_address` - Advertising address of the BIG as array of 6 bytes
+/// * `advertising_sid` - Advertising SID of the BIG
+/// * `bis_id` - Identifier of the synchronized BIS
+/// * `bis_connection_handle` - Returns the handle of the BIS if synchronized
 /// # Safety
 /// - This should be called from the thread of creation
 /// - `ll` must be a valid pointers
-bool link_layer_get_bis_connection_handle(const LinkLayer* ll, uint8_t big_id, uint8_t bis_id,
+/// - `advertiser_address` must be valid for reads for 6 bytes
+bool link_layer_get_bis_connection_handle(const LinkLayer* ll,
+                                          const uint8_t (*advertiser_address)[6],
+                                          uint8_t advertising_sid, uint8_t bis_id,
                                           uint16_t* bis_connection_handle);
 
 /// Query the BIG configuration for a BIG established with

@@ -98,6 +98,7 @@ tests = [
     "LMP.LIH.BV_143_C",
     "LMP.LIH.BV_144_C",
     "LMP.LIH.BV_149_C",
+    "LL.bis_synchronization",
     "LL.connection_keepalive",
     "LL.scan_collision",
     "LL.scan_concurrency",
